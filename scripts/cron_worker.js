@@ -2,6 +2,7 @@ import axios from "axios";
 import dotenv from "dotenv";
 import { realpathSync } from "fs";
 import { fileURLToPath } from "url";
+import { runSnapshots } from "./gap_finder.js";
 import { publishNewReport } from "./publish_new_report.js";
 
 dotenv.config();
@@ -115,6 +116,16 @@ export const PUBLISHER_SCHEDULES = [
   { prefix: "ira", minute: 55, limit: 2 },
 ];
 
+/**
+ * Alternates every hour between refreshing aging active reports ("update")
+ * and publishing new long-tail reports ("new").
+ * Even hours (00, 02, 04, ...): "update"
+ * Odd hours  (01, 03, 05, ...): "new"
+ */
+export function getHourlyRunMode(now = new Date()) {
+  return now.getHours() % 2 === 0 ? "update" : "new";
+}
+
 // =============================================================================
 // 📬 ASYNC FIFO JOB QUEUE
 // Ensures no publisher job is ever skipped when prior jobs take > 5 minutes.
@@ -226,10 +237,11 @@ async function processQueue() {
         (activeProvider === "openrouter"
           ? process.env.OPENROUTER_MODEL || "deepseek/deepseek-v4.1-flash-1017"
           : process.env.DEEPSEEK_MODEL || "deepseek-chat");
+      const activeMode = jobOptions.mode || getHourlyRunMode();
 
       console.log(`\n======================================================`);
       console.log(
-        `🚀 [${new Date().toISOString()}] Executing Job: Prefix [${prefix}], Limit [${limit}] — AI: ${activeProvider} (${activeModel})`,
+        `🚀 [${new Date().toISOString()}] Executing Job: Prefix [${prefix}], Limit [${limit}], Mode [${activeMode.toUpperCase()}] — AI: ${activeProvider} (${activeModel})`,
       );
       if (parseFloat(waitTimeSec) > 5) {
         console.log(
@@ -245,6 +257,7 @@ async function processQueue() {
           publishNewReport(prefix, limit, null, null, {
             provider: activeProvider,
             model: activeModel,
+            mode: activeMode,
           }),
           new Promise((_, reject) =>
             setTimeout(
@@ -360,6 +373,51 @@ export async function triggerSitemapGeneration() {
 }
 
 let lastSitemapTriggerKey = "";
+let lastSnapshotTriggerKey = "";
+
+const SNAPSHOT_CRON_DAY_UTC = parseInt(process.env.SNAPSHOT_CRON_DAY_UTC ?? "1", 10); // 1 = Monday
+const SNAPSHOT_CRON_HOUR_UTC = parseInt(process.env.SNAPSHOT_CRON_HOUR_UTC ?? "2", 10); // 02:00 UTC
+
+export const snapshotRunnerState = {
+  running: false,
+  lastStartedAt: null,
+  lastFinishedAt: null,
+  lastTrigger: null,
+  lastError: null,
+};
+
+export async function triggerSnapshotJob({
+  publisher = "all",
+  windows = [7, 28],
+  trigger = "WEEKLY_CRON",
+} = {}) {
+  if (snapshotRunnerState.running) {
+    return { started: false, reason: "already_running", state: snapshotRunnerState };
+  }
+
+  snapshotRunnerState.running = true;
+  snapshotRunnerState.lastStartedAt = new Date().toISOString();
+  snapshotRunnerState.lastTrigger = trigger;
+  snapshotRunnerState.lastError = null;
+
+  try {
+    const results = await runSnapshots({
+      publisher,
+      windows,
+      trigger,
+      cleanup: true,
+      allowInteractive: false,
+    });
+    snapshotRunnerState.lastFinishedAt = new Date().toISOString();
+    return { started: true, results, state: snapshotRunnerState };
+  } catch (err) {
+    snapshotRunnerState.lastError = err.message || String(err);
+    snapshotRunnerState.lastFinishedAt = new Date().toISOString();
+    throw err;
+  } finally {
+    snapshotRunnerState.running = false;
+  }
+}
 
 // Mode 2: Minute tick dispatcher
 export function startMinuteDispatcher(options = {}) {
@@ -379,6 +437,9 @@ export function startMinuteDispatcher(options = {}) {
   console.log(
     `🗺️ Daily sitemap generation scheduled at 02:00 AM and 02:00 PM local server time.\n`,
   );
+  console.log(
+    `📸 Weekly GSC snapshot scheduled for UTC day ${SNAPSHOT_CRON_DAY_UTC} at ${String(SNAPSHOT_CRON_HOUR_UTC).padStart(2, "0")}:00 UTC.\n`,
+  );
 
   // Check every 30 seconds to accurately catch minute transitions
   tickTimer = setInterval(async () => {
@@ -386,6 +447,28 @@ export function startMinuteDispatcher(options = {}) {
       const now = new Date();
       const currentMinute = now.getMinutes();
       const currentHour = now.getHours(); // Local server time (0-23)
+
+      // Weekly GSC Snapshot (default: Monday 02:00 UTC)
+      if (
+        now.getUTCDay() === SNAPSHOT_CRON_DAY_UTC &&
+        now.getUTCHours() === SNAPSHOT_CRON_HOUR_UTC &&
+        now.getUTCMinutes() === 0
+      ) {
+        const snapKey = `${now.getUTCFullYear()}-${now.getUTCMonth() + 1}-${now.getUTCDate()}`;
+        if (lastSnapshotTriggerKey !== snapKey) {
+          lastSnapshotTriggerKey = snapKey;
+          console.log(
+            `\n📸 [${now.toISOString()}] Scheduled Weekly GSC Snapshot started across all publishers.`,
+          );
+          triggerSnapshotJob({
+            publisher: "all",
+            windows: [7, 28],
+            trigger: "WEEKLY_CRON",
+          }).catch((err) => {
+            console.error(`❌ Error in weekly GSC snapshot:`, err.message || err);
+          });
+        }
+      }
 
       // Twice a day: 2:00 AM (hour 2) and 2:00 PM (hour 14) local server time
       if (currentMinute === 0 && (currentHour === 2 || currentHour === 14)) {
@@ -406,25 +489,28 @@ export function startMinuteDispatcher(options = {}) {
         return;
       }
 
-      // Find matching schedule for this exact minute of the hour
-      const matchingSchedule = PUBLISHER_SCHEDULES.find(
+      // Find all matching schedules for this exact minute (supports multiple publishers at :55)
+      const matchingSchedules = PUBLISHER_SCHEDULES.filter(
         (s) => s.minute === currentMinute,
       );
-      if (matchingSchedule) {
+      if (matchingSchedules.length > 0) {
         lastTriggeredMinute = currentMinute;
-        console.log(
-          `\n🔔 Hourly Schedule Trigger at :${String(currentMinute).padStart(2, "0")}: Publisher [${matchingSchedule.prefix}] (limit: ${matchingSchedule.limit}) [${activeProvider}]`,
-        );
-        executePublishingJob(
-          matchingSchedule.prefix,
-          matchingSchedule.limit,
-          options,
-        ).catch((err) => {
-          console.error(
-            `❌ Background error for [${matchingSchedule.prefix}]:`,
-            err.message || err,
+        const hourlyMode = options.mode || getHourlyRunMode(now);
+        for (const matchingSchedule of matchingSchedules) {
+          console.log(
+            `\n🔔 Hourly Schedule Trigger at :${String(currentMinute).padStart(2, "0")}: Publisher [${matchingSchedule.prefix}] (limit: ${matchingSchedule.limit}) [mode: ${hourlyMode.toUpperCase()}] [${activeProvider}]`,
           );
-        });
+          executePublishingJob(
+            matchingSchedule.prefix,
+            matchingSchedule.limit,
+            { ...options, mode: hourlyMode },
+          ).catch((err) => {
+            console.error(
+              `❌ Background error for [${matchingSchedule.prefix}]:`,
+              err.message || err,
+            );
+          });
+        }
       }
     } catch (tickErr) {
       console.error(
@@ -507,6 +593,7 @@ if (isInvokedDirectly) {
     .find((a) => a.startsWith("--provider="))
     ?.split("=")[1];
   const modelFlag = flags.find((a) => a.startsWith("--model="))?.split("=")[1];
+  const modeFlag = flags.find((a) => a.startsWith("--mode="))?.split("=")[1];
 
   if (isSitemap) {
     (async () => {
@@ -543,6 +630,7 @@ if (isInvokedDirectly) {
     const runOptions = {
       provider: activeProvider,
       model: activeModel,
+      ...(modeFlag ? { mode: modeFlag.toLowerCase() } : {}),
     };
 
     // Warn if required API key is missing
@@ -587,7 +675,10 @@ if (isInvokedDirectly) {
       console.log(`   One-time:       ${isOnce ? "Yes" : "No"}`);
     } else {
       console.log(
-        `   Mode:           Hourly Minute Dispatcher (Continuous 24/7 Daemon)`,
+        `   Mode:           Alternating Hourly Daemon (Even Hr: UPDATE >3m | Odd Hr: NEW PUBLISH)`,
+      );
+      console.log(
+        `   Current Hour:   ${new Date().getHours()}:xx -> [${(modeFlag || getHourlyRunMode()).toUpperCase()}]`,
       );
       console.log(`   Schedules:`);
       for (const item of PUBLISHER_SCHEDULES) {

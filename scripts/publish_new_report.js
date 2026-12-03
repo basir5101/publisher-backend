@@ -375,6 +375,9 @@ export async function publishNewReport(
   options = {},
 ) {
   const opts = typeof options === "string" ? { provider: options } : (options || {});
+  const mode = ["update", "new", "auto"].includes(String(opts.mode || "").toLowerCase())
+    ? String(opts.mode).toLowerCase()
+    : "auto";
   const CONCURRENCY = parseInt(process.env.PUBLISH_CONCURRENCY, 10) || 3;
   const activeProvider = (
     opts.provider ||
@@ -390,8 +393,8 @@ export async function publishNewReport(
         ? process.env.GEMINI_MODEL || "gemini-3.8-flash"
         : process.env.DEEPSEEK_MODEL || "deepseek-chat");
 
-  // 1. PRIORITY: Check GSCKeywords table first when no specific report ID is requested
-  if (!id && !opts.skipGSC) {
+  // 1. PRIORITY: Check GSCKeywords table first when publishing new content (skip during update hour)
+  if (!id && !opts.skipGSC && mode !== "update") {
     try {
       console.log(
         `\n🎯 [${prefix}] Checking GSCKeywords table for prioritized publishing (target limit: ${limit})...`,
@@ -434,9 +437,9 @@ export async function publishNewReport(
 
   try {
     console.log(
-      `\n🚀 [${prefix}] Publishing ${id ? `report ID: ${id}` : `${limit} report(s)`} — AI: ${activeProvider} (${activeModel}) — concurrency: ${CONCURRENCY}`,
+      `\n🚀 [${prefix}] ${mode === "update" ? "Updating" : "Publishing"} ${id ? `report ID: ${id}` : `${limit} report(s)`} [mode: ${mode}] — AI: ${activeProvider} (${activeModel}) — concurrency: ${CONCURRENCY}`,
     );
-    const reports = await findInactiveMarketKeywords(prefix, limit, id);
+    const reports = await findInactiveMarketKeywords(prefix, limit, id, mode);
     if (!reports || reports.length === 0) {
       console.log(
         `❌ No inactive market keywords found for prefix "${prefix}"${id ? ` with ID ${id}` : ""}.`,
@@ -1007,12 +1010,16 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     providerFlag ||
     (isFlagOpenRouter ? "openrouter" : positional[4] || null);
 
+  const modeFlag = flags
+    .find((arg) => arg.startsWith("--mode="))
+    ?.split("=")[1];
   const skipGSC = flags.includes("--skip-gsc");
   const dryRun = flags.includes("--dry-run");
 
   publishNewReport(targetPrefix, targetLimit, targetId, targetSegments, {
     provider: cliProvider,
     model: modelFlag,
+    mode: modeFlag || "auto",
     skipGSC,
     dryRun,
   })

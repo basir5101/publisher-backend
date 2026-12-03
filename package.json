@@ -6,6 +6,10 @@
   "scripts": {
     "server": "node server.js",
     "cron": "node scripts/cron_worker.js",
+    "sitemap": "node scripts/cron_worker.js --sitemap",
+    "sync-keywords": "node scripts/sync_gsc_keywords.js",
+    "publish-gsc": "node scripts/publish_from_gsc.js",
+    "snapshot": "node scripts/gap_finder.js --all",
     "test": "echo \"Error: no test specified\" && exit 1"
   },
   "author": "",

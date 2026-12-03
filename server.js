@@ -1,7 +1,12 @@
 import dotenv from "dotenv";
 import http from "node:http";
 import { publishNewReport } from "./scripts/publish_new_report.js";
-import { startMinuteDispatcher, triggerSitemapGeneration } from "./scripts/cron_worker.js";
+import {
+  snapshotRunnerState,
+  startMinuteDispatcher,
+  triggerSitemapGeneration,
+  triggerSnapshotJob,
+} from "./scripts/cron_worker.js";
 import { isNewPublisher } from "./scripts/constants.js";
 
 dotenv.config();
@@ -172,7 +177,65 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
-  // 5. 404 for unknown routes
+  // 5. GSC Snapshot Status & Trigger Endpoints
+  if (req.method === "GET" && url.pathname === "/api/snapshot/status") {
+    return sendJSON(res, 200, {
+      success: true,
+      ...snapshotRunnerState,
+    });
+  }
+
+  if (req.method === "POST" && url.pathname === "/api/snapshot") {
+    const authHeader = req.headers["authorization"];
+    const xApiKey = req.headers["x-api-key"];
+    const token =
+      authHeader && authHeader.startsWith("Bearer ")
+        ? authHeader.slice(7)
+        : xApiKey;
+
+    if (API_SECRET && token !== API_SECRET) {
+      return sendJSON(res, 401, {
+        error: "Unauthorized",
+        message:
+          "Invalid or missing API key in Authorization or X-API-Key header.",
+      });
+    }
+
+    if (snapshotRunnerState.running) {
+      return sendJSON(res, 409, {
+        success: false,
+        message: "A GSC snapshot run is already in progress.",
+        ...snapshotRunnerState,
+      });
+    }
+
+    try {
+      const body = await parseBody(req);
+      const publisher = (body.publisher || "all").toLowerCase();
+      const windows = Array.isArray(body.windows) && body.windows.length > 0
+        ? body.windows.map((w) => parseInt(w, 10)).filter((n) => n > 0)
+        : [7, 28];
+
+      sendJSON(res, 202, {
+        success: true,
+        message: `GSC snapshot triggered for publisher=${publisher} (windows=${windows.join(",")}).`,
+        acceptedAt: new Date().toISOString(),
+      });
+
+      triggerSnapshotJob({
+        publisher,
+        windows,
+        trigger: "MANUAL",
+      }).catch((err) => {
+        console.error("❌ [API Snapshot] Error:", err.message || err);
+      });
+    } catch (err) {
+      return sendJSON(res, 400, { error: "Bad Request", message: err.message });
+    }
+    return;
+  }
+
+  // 6. 404 for unknown routes
   sendJSON(res, 404, { error: "Not Found", path: url.pathname });
 });
 
@@ -182,6 +245,8 @@ server.listen(PORT, () => {
   );
   console.log(`   Endpoint: POST http://localhost:${PORT}/api/publish`);
   console.log(`   Endpoint: POST http://localhost:${PORT}/api/sitemap/generate`);
+  console.log(`   Endpoint: POST http://localhost:${PORT}/api/snapshot`);
+  console.log(`   Endpoint: GET  http://localhost:${PORT}/api/snapshot/status`);
   console.log(`   Health:   GET  http://localhost:${PORT}/health`);
   console.log(
     `   Auth Key: ${API_SECRET ? "Configured (" + API_SECRET.slice(0, 4) + "***)" : "None"}\n`,

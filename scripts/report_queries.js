@@ -2,15 +2,321 @@ import axios from "axios";
 import { DEFAULT_REPORT_PRICE, getNoOfPages, isNewPublisher } from "./constants.js";
 import pool from "./db.js";
 
-// Simple db call for checking payment_gateway table
-export async function findInactiveMarketKeywords(prefix, limit = 1, id = null) {
+const WORD_COUNT_SQL = (colExpr) =>
+  `(length(trim(${colExpr})) - length(replace(trim(${colExpr}), ' ', '')) + 1)`;
+
+const UPDATE_PRIORITY_CASE_SQL = (kwExpr) => `
+  CASE
+    WHEN km.tier = 'Tier 1 (Core Volume >= 100)' AND ${WORD_COUNT_SQL(kwExpr)} >= 4 THEN 1
+    WHEN km.tier = 'Tier 2 (High-Intent B2B Gem)' AND ${WORD_COUNT_SQL(kwExpr)} >= 4 THEN 2
+    WHEN km.tier = 'Tier 1 (Core Volume >= 100)' THEN 3
+    WHEN km.tier = 'Tier 2 (High-Intent B2B Gem)' THEN 4
+    WHEN ${WORD_COUNT_SQL(kwExpr)} >= 4 THEN 5
+    ELSE 6
+  END
+`;
+
+const NEW_PUBLISHER_PRIORITY_CASE_SQL = (kwExpr) => `
+  CASE
+    WHEN km.tier = 'Tier 1 (Core Volume >= 100)' AND ${WORD_COUNT_SQL(kwExpr)} >= 4 THEN 1
+    WHEN km.tier = 'Tier 2 (High-Intent B2B Gem)' AND ${WORD_COUNT_SQL(kwExpr)} >= 4 THEN 2
+    WHEN km.tier = 'Tier 1 (Core Volume >= 100)' THEN 3
+    WHEN km.tier = 'Tier 2 (High-Intent B2B Gem)' THEN 4
+    WHEN km.search_volume > 0 AND ${WORD_COUNT_SQL(kwExpr)} >= 4 THEN 5
+    WHEN km.search_volume > 0 THEN 6
+    WHEN km.keyword IS NULL AND ${WORD_COUNT_SQL(kwExpr)} >= 4 THEN 7
+    ELSE 8
+  END
+`;
+
+const NEW_PUBLISHER_CROSS_COUNT_SQL = `
+  COALESCE((
+    SELECT COUNT(DISTINCT r2.publisher_code)
+    FROM "report" r2
+    WHERE (
+      (r."keyword_data_Id" IS NOT NULL AND r2."keyword_data_Id" = r."keyword_data_Id")
+      OR r2."marketKeyword" = r."marketKeyword"
+    )
+    AND r2.active = true
+    AND r2.publisher_code != r.publisher_code
+  ), 0)::int AS already_published_count,
+  COALESCE((
+    SELECT ARRAY_AGG(DISTINCT r2.publisher_code)
+    FROM "report" r2
+    WHERE (
+      (r."keyword_data_Id" IS NOT NULL AND r2."keyword_data_Id" = r."keyword_data_Id")
+      OR r2."marketKeyword" = r."marketKeyword"
+    )
+    AND r2.active = true
+    AND r2.publisher_code != r.publisher_code
+  ), ARRAY[]::text[]) AS published_publishers
+`;
+
+async function queryNewPublisherReports(prefix, limit, targetMode) {
+  if (targetMode === "update") {
+    const res = await pool.query(
+      `
+      WITH EligibleReports AS (
+        SELECT
+          r.id,
+          r.active,
+          r."marketKeyword",
+          r.slug,
+          r."content_key",
+          r."categoryId",
+          r."publisher_code",
+          r."keyword_data_Id",
+          r."updatedAt",
+          km.search_volume,
+          km.tier,
+          ${WORD_COUNT_SQL('r."marketKeyword"')} AS word_count,
+          ${UPDATE_PRIORITY_CASE_SQL('r."marketKeyword"')} AS priority_rank,
+          ROW_NUMBER() OVER (
+            PARTITION BY r."categoryId"
+            ORDER BY
+              ${UPDATE_PRIORITY_CASE_SQL('r."marketKeyword"')} ASC,
+              ${WORD_COUNT_SQL('r."marketKeyword"')} DESC,
+              km.search_volume DESC,
+              r."updatedAt" ASC
+          ) AS rn
+        FROM "report" r
+        JOIN keyword_metrics km ON r."marketKeyword" = km.keyword
+        WHERE r."publisher_code" = $1
+          AND r.active = true
+          AND r."updatedAt" < NOW() - INTERVAL '3 months'
+          AND km.search_volume > 0
+      )
+      SELECT
+        r.id,
+        r.active,
+        r."marketKeyword",
+        r.slug,
+        r."content_key",
+        r."categoryId",
+        r."keyword_data_Id",
+        ${NEW_PUBLISHER_CROSS_COUNT_SQL}
+      FROM EligibleReports r
+      ORDER BY r.rn ASC, r.priority_rank ASC, r.word_count DESC, r.search_volume DESC, r."updatedAt" ASC
+      LIMIT $2;
+      `,
+      [prefix, limit],
+    );
+    return res.rows;
+  }
+
+  // New publish mode for partitioned publisher ("imd", "ira")
+  const res = await pool.query(
+    `
+    WITH PendingReports AS (
+      SELECT
+        r.id,
+        r.active,
+        r."marketKeyword",
+        r.slug,
+        r."content_key",
+        r."categoryId",
+        r."publisher_code",
+        r."keyword_data_Id",
+        COALESCE(km.search_volume, 0) AS search_volume,
+        COALESCE(km.cpc, 0) AS cpc,
+        ${WORD_COUNT_SQL('r."marketKeyword"')} AS word_count,
+        ${NEW_PUBLISHER_PRIORITY_CASE_SQL('r."marketKeyword"')} AS priority_rank,
+        ROW_NUMBER() OVER (
+          PARTITION BY r."categoryId"
+          ORDER BY
+            ${NEW_PUBLISHER_PRIORITY_CASE_SQL('r."marketKeyword"')} ASC,
+            ${WORD_COUNT_SQL('r."marketKeyword"')} DESC,
+            COALESCE(km.search_volume, 0) DESC,
+            COALESCE(km.cpc, 0) DESC
+        ) AS rn
+      FROM "report" r
+      LEFT JOIN keyword_metrics km ON r."marketKeyword" = km.keyword
+      WHERE r."publisher_code" = $1
+        AND r.active = false
+        AND (km.keyword IS NULL OR km.search_volume > 0)
+        AND NOT EXISTS (
+          SELECT 1
+          FROM "report" r2
+          WHERE (
+            (r."keyword_data_Id" IS NOT NULL AND r2."keyword_data_Id" = r."keyword_data_Id")
+            OR r2."marketKeyword" = r."marketKeyword"
+          )
+          AND r2.publisher_code != r.publisher_code
+          AND r2.active = true
+          AND r2."publishedAt" >= NOW() - INTERVAL '15 days'
+        )
+    )
+    SELECT
+      r.id,
+      r.active,
+      r."marketKeyword",
+      r.slug,
+      r."content_key",
+      r."categoryId",
+      r."keyword_data_Id",
+      ${NEW_PUBLISHER_CROSS_COUNT_SQL}
+    FROM PendingReports r
+    ORDER BY r.rn ASC, r.priority_rank ASC, r.word_count DESC, r.search_volume DESC, r.cpc DESC
+    LIMIT $2;
+    `,
+    [prefix, limit],
+  );
+  return res.rows;
+}
+
+async function queryLegacyPublisherReports(reportTable, limit, targetMode) {
+  if (targetMode === "update") {
+    const res = await pool.query(
+      `
+      WITH EligibleReports AS (
+        SELECT
+          r.id,
+          r.active,
+          r."marketKeyword",
+          r."categoryId",
+          r."updatedAt",
+          km.search_volume,
+          ${WORD_COUNT_SQL('r."marketKeyword"')} AS word_count,
+          ${UPDATE_PRIORITY_CASE_SQL('r."marketKeyword"')} AS priority_rank,
+          ROW_NUMBER() OVER (
+            PARTITION BY r."categoryId"
+            ORDER BY
+              ${UPDATE_PRIORITY_CASE_SQL('r."marketKeyword"')} ASC,
+              ${WORD_COUNT_SQL('r."marketKeyword"')} DESC,
+              km.search_volume DESC,
+              r."updatedAt" ASC
+          ) AS rn
+        FROM "${reportTable}" r
+        JOIN keyword_metrics km ON r."marketKeyword" = km.keyword
+        WHERE r.active = true
+          AND r."updatedAt" < NOW() - INTERVAL '3 months'
+          AND km.search_volume > 0
+      )
+      SELECT
+        id,
+        active,
+        "marketKeyword"
+      FROM EligibleReports
+      ORDER BY rn ASC, priority_rank ASC, word_count DESC, search_volume DESC, "updatedAt" ASC
+      LIMIT $1;
+      `,
+      [limit],
+    );
+    return res.rows;
+  }
+
+  // New publish mode for legacy publisher: staged index-driven queries so large tables (dim/amr/mra) stay fast
+  const stages = [
+    {
+      label: "Tier 1 Long-Tail (>=4 words, vol >= 100)",
+      filterSql: `km.search_volume >= 100 AND ${WORD_COUNT_SQL("km.keyword")} >= 4`,
+      driverOrderSql: `km.search_volume DESC`,
+      rankOrderSql: `word_count DESC, search_volume DESC`,
+    },
+    {
+      label: "Tier 2 B2B Gems Long-Tail (>=4 words, CPC > $2)",
+      filterSql: `km.tier = 'Tier 2 (High-Intent B2B Gem)' AND km.search_volume > 0 AND ${WORD_COUNT_SQL("km.keyword")} >= 4`,
+      driverOrderSql: `km.cpc DESC, km.search_volume DESC`,
+      rankOrderSql: `word_count DESC, cpc DESC, search_volume DESC`,
+    },
+    {
+      label: "Tier 1 Core Volume (<4 words, vol >= 100)",
+      filterSql: `km.search_volume >= 100`,
+      driverOrderSql: `km.search_volume DESC`,
+      rankOrderSql: `word_count DESC, search_volume DESC`,
+    },
+    {
+      label: "Low Volume Long-Tail (>=4 words, vol > 0)",
+      filterSql: `km.search_volume > 0 AND ${WORD_COUNT_SQL("km.keyword")} >= 4`,
+      driverOrderSql: `km.search_volume DESC`,
+      rankOrderSql: `word_count DESC, search_volume DESC`,
+    },
+    {
+      label: "Remaining Volume (> 0)",
+      filterSql: `km.search_volume > 0`,
+      driverOrderSql: `km.search_volume DESC`,
+      rankOrderSql: `word_count DESC, search_volume DESC`,
+    },
+  ];
+
+  const collected = [];
+  const seenIds = new Set();
+
+  for (const stage of stages) {
+    const remaining = limit - collected.length;
+    if (remaining <= 0) break;
+
+    const excludeIds = Array.from(seenIds);
+    const excludeClause = excludeIds.length > 0 ? `AND NOT (r.id = ANY($2::int[]))` : "";
+    const params = excludeIds.length > 0 ? [remaining, excludeIds] : [remaining];
+
+    const res = await pool.query(
+      `
+      WITH CandidatePool AS (
+        SELECT
+          r.id,
+          r.active,
+          r."marketKeyword",
+          r."categoryId",
+          km.search_volume,
+          km.cpc,
+          ${WORD_COUNT_SQL("km.keyword")} AS word_count
+        FROM keyword_metrics km
+        JOIN "${reportTable}" r ON r."marketKeyword" = km.keyword
+        WHERE r.active = false
+          AND ${stage.filterSql}
+          ${excludeClause}
+        ORDER BY ${stage.driverOrderSql}
+        LIMIT 300
+      ),
+      Ranked AS (
+        SELECT
+          *,
+          ROW_NUMBER() OVER (
+            PARTITION BY "categoryId"
+            ORDER BY ${stage.rankOrderSql}
+          ) AS rn
+        FROM CandidatePool
+      )
+      SELECT
+        id,
+        active,
+        "marketKeyword"
+      FROM Ranked
+      ORDER BY rn ASC, ${stage.rankOrderSql}
+      LIMIT $1;
+      `,
+      params,
+    );
+
+    for (const row of res.rows) {
+      if (!seenIds.has(row.id)) {
+        seenIds.add(row.id);
+        collected.push(row);
+      }
+    }
+  }
+
+  return collected;
+}
+
+// Simple db call for fetching reports for publishing (new) or refreshing (update)
+export async function findInactiveMarketKeywords(
+  prefix,
+  limit = 1,
+  id = null,
+  mode = "auto",
+) {
   const reportTable = `${prefix}_report`;
+  const normalizedMode = ["update", "new"].includes(String(mode || "").toLowerCase())
+    ? String(mode).toLowerCase()
+    : "new";
+
   try {
     console.log("Connecting to PostgreSQL...");
 
-    let result = [];
-
     if (id) {
+      let result;
       if (isNewPublisher(prefix)) {
         result = await pool.query(
           `
@@ -22,41 +328,11 @@ export async function findInactiveMarketKeywords(prefix, limit = 1, id = null) {
             r."content_key", 
             r."categoryId",
             r."keyword_data_Id",
-            COALESCE((
-              SELECT COUNT(DISTINCT r2.publisher_code)
-              FROM "report" r2
-              WHERE (
-                (r."keyword_data_Id" IS NOT NULL AND r2."keyword_data_Id" = r."keyword_data_Id")
-                OR r2."marketKeyword" = r."marketKeyword"
-              )
-              AND r2.active = true
-              AND r2.publisher_code != r.publisher_code
-            ), 0)::int AS already_published_count,
-            COALESCE((
-              SELECT ARRAY_AGG(DISTINCT r2.publisher_code)
-              FROM "report" r2
-              WHERE (
-                (r."keyword_data_Id" IS NOT NULL AND r2."keyword_data_Id" = r."keyword_data_Id")
-                OR r2."marketKeyword" = r."marketKeyword"
-              )
-              AND r2.active = true
-              AND r2.publisher_code != r.publisher_code
-            ), ARRAY[]::text[]) AS published_publishers
+            ${NEW_PUBLISHER_CROSS_COUNT_SQL}
           FROM "report" r
           WHERE r."publisher_code" = $1 AND r.id = $2
-            AND NOT EXISTS (
-              SELECT 1
-              FROM "report" r2
-              WHERE (
-                (r."keyword_data_Id" IS NOT NULL AND r2."keyword_data_Id" = r."keyword_data_Id")
-                OR r2."marketKeyword" = r."marketKeyword"
-              )
-              AND r2.publisher_code != r.publisher_code
-              AND r2.active = true
-              AND r2."publishedAt" >= NOW() - INTERVAL '15 days'
-            )
           LIMIT 1;
-        `,
+          `,
           [prefix, id],
         );
       } else {
@@ -70,137 +346,46 @@ export async function findInactiveMarketKeywords(prefix, limit = 1, id = null) {
           FROM "${reportTable}"
           WHERE id = $1
           LIMIT 1;
-        `,
+          `,
           [id],
         );
       }
-    } else if (isNewPublisher(prefix)) {
-      result = await pool.query(
-        `
-    WITH PendingReports AS (
-      SELECT 
-        r.id, 
-        r.active,
-        r."marketKeyword",
-        r.slug,
-        r."content_key",
-        r."categoryId",
-        r."publisher_code",
-        r."keyword_data_Id",
-        ROW_NUMBER() OVER (PARTITION BY r."categoryId" ORDER BY RANDOM()) AS rn
-      FROM "report" r
-      WHERE r."publisher_code" = $1
-        AND r.active = false
-        AND NOT EXISTS (
-          SELECT 1
-          FROM "report" r2
-          WHERE (
-            (r."keyword_data_Id" IS NOT NULL AND r2."keyword_data_Id" = r."keyword_data_Id")
-            OR r2."marketKeyword" = r."marketKeyword"
-          )
-          AND r2.publisher_code != r.publisher_code
-          AND r2.active = true
-          AND r2."publishedAt" >= NOW() - INTERVAL '15 days'
-        )
-    )
-    SELECT 
-      r.id, 
-      r.active, 
-      r."marketKeyword", 
-      r.slug, 
-      r."content_key", 
-      r."categoryId",
-      r."keyword_data_Id",
-      COALESCE((
-        SELECT COUNT(DISTINCT r2.publisher_code)
-        FROM "report" r2
-        WHERE (
-          (r."keyword_data_Id" IS NOT NULL AND r2."keyword_data_Id" = r."keyword_data_Id")
-          OR r2."marketKeyword" = r."marketKeyword"
-        )
-        AND r2.active = true
-        AND r2.publisher_code != r.publisher_code
-      ), 0)::int AS already_published_count,
-      COALESCE((
-        SELECT ARRAY_AGG(DISTINCT r2.publisher_code)
-        FROM "report" r2
-        WHERE (
-          (r."keyword_data_Id" IS NOT NULL AND r2."keyword_data_Id" = r."keyword_data_Id")
-          OR r2."marketKeyword" = r."marketKeyword"
-        )
-        AND r2.active = true
-        AND r2.publisher_code != r.publisher_code
-      ), ARRAY[]::text[]) AS published_publishers
-    FROM PendingReports r
-    ORDER BY rn ASC, RANDOM()
-    LIMIT $2;
-  `,
-        [prefix, limit],
+
+      console.log(
+        `Successfully queried ${isNewPublisher(prefix) ? '"report"' : reportTable} by ID=${id}. Found ${result.rowCount} rows.`,
       );
-    } else if (["dim", "amr", "mra", "pmr"].includes(prefix)) {
-      result = await pool.query(
-        `
-            WITH PendingReports AS (
-                SELECT 
-                    id, 
-                    active,
-                    "marketKeyword",
-                    "categoryId",
-                    ROW_NUMBER() OVER (PARTITION BY "categoryId" ORDER BY RANDOM()) AS rn
-                FROM "${reportTable}"
-                WHERE active = true
-                    AND "updatedAt" < '2026-09-13T00:00:00Z'::timestamp
-                    AND "seoengine" = false
-            )
-            SELECT 
-                id, 
-                active,
-                "marketKeyword"
-            FROM PendingReports
-            ORDER BY rn ASC, RANDOM()
-            LIMIT $1;
-        `,
-        [limit],
+      return result.rows;
+    }
+
+    const runQuery = (targetMode) =>
+      isNewPublisher(prefix)
+        ? queryNewPublisherReports(prefix, limit, targetMode)
+        : queryLegacyPublisherReports(reportTable, limit, targetMode);
+
+    let rows = await runQuery(normalizedMode);
+    let effectiveMode = normalizedMode;
+
+    // Automatic fallback if requested mode has 0 eligible reports for this publisher
+    if (rows.length === 0) {
+      const fallbackMode = normalizedMode === "update" ? "new" : "update";
+      console.log(
+        `ℹ️ [${prefix}] 0 reports eligible in "${normalizedMode}" mode. Falling back to "${fallbackMode}" mode...`,
       );
-    } else {
-      result = await pool.query(
-        `
-            WITH PendingReports AS (
-                SELECT 
-                    id, 
-                    active,
-                    "marketKeyword",
-                    "categoryId",
-                    ROW_NUMBER() OVER (PARTITION BY "categoryId" ORDER BY RANDOM()) AS rn
-                FROM "${reportTable}"
-                WHERE active = false
-            )
-            SELECT 
-                id, 
-                active,
-                "marketKeyword"
-            FROM PendingReports
-            ORDER BY rn ASC, RANDOM()
-            LIMIT $1;
-        `,
-        [limit],
-      );
+      rows = await runQuery(fallbackMode);
+      effectiveMode = fallbackMode;
     }
 
     console.log(
-      `Successfully queried ${reportTable} table. Found ${result.rowCount} rows.`,
+      `Successfully queried ${isNewPublisher(prefix) ? '"report"' : reportTable} [mode: ${effectiveMode}]. Found ${rows.length} rows.`,
     );
-    // log the ids
     console.log(
       "reports",
-      result.rows.map((r) => r?.id),
+      rows.map((r) => r?.id),
       "prefix",
       prefix,
     );
-    // Fix: Return just the rows array for easier handling later
-    return result.rows;
+    return rows;
   } catch (err) {
-    // Fix: Log the full error stack for better troubleshooting
     console.error("Error executing query:", err.stack);
     throw err;
   }
