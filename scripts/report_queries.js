@@ -1141,6 +1141,203 @@ export async function purgeCache(id, prefix) {
   return { domain, zoneId };
 }
 
+function mergeSimilarIds(existingIds, idsToPrepend, selfId, maxLinks = 10) {
+  const selfStr = String(selfId);
+  const seen = new Set();
+  const merged = [];
+
+  for (const raw of [...(idsToPrepend || []), ...(existingIds || [])]) {
+    if (raw === null || raw === undefined) continue;
+    const str = String(raw).trim();
+    if (!str || str === selfStr || seen.has(str)) continue;
+    seen.add(str);
+    merged.push(str);
+    if (merged.length >= maxLinks) break;
+  }
+
+  return merged;
+}
+
+/**
+ * Bidirectionally cross-link Report A (newly published from GSC) and Report B (source_report_id)
+ * plus up to 3 active sibling reports spawned from the same Report B, capped at maxLinks (8-10).
+ */
+export async function linkSimilarReports({
+  publisherCode,
+  newReportId,
+  sourceReportId,
+  maxLinks = 10,
+}) {
+  if (!publisherCode || !newReportId || !sourceReportId) {
+    return { linked: false, reason: "missing_ids" };
+  }
+  if (String(newReportId) === String(sourceReportId)) {
+    return { linked: false, reason: "self_link_skipped" };
+  }
+
+  const isNew = isNewPublisher(publisherCode);
+  const arrayCast = isNew ? "bigint[]" : "int[]";
+  const formatParam = (ids) => (isNew ? ids.map(String) : ids.map((x) => parseInt(x, 10)));
+
+  try {
+    // 1. Verify sourceReportId (Report B) is active and load its current similar_reports
+    const sourceRes = isNew
+      ? await pool.query(
+          `SELECT id, similar_reports FROM "report" WHERE publisher_code = $1 AND id = $2 AND active = true LIMIT 1`,
+          [publisherCode, String(sourceReportId)],
+        )
+      : await pool.query(
+          `SELECT id, similar_reports FROM "${publisherCode}_report" WHERE id = $1 AND active = true LIMIT 1`,
+          [parseInt(sourceReportId, 10)],
+        );
+
+    if (sourceRes.rows.length === 0) {
+      console.log(
+        `ℹ️ [Cross-Link] Source report ${sourceReportId} not found or inactive for ${publisherCode}. Skipping.`,
+      );
+      return { linked: false, reason: "source_inactive_or_missing" };
+    }
+
+    // 2. Load current similar_reports of Report A (newReportId)
+    const targetRes = isNew
+      ? await pool.query(
+          `SELECT id, similar_reports FROM "report" WHERE publisher_code = $1 AND id = $2 AND active = true LIMIT 1`,
+          [publisherCode, String(newReportId)],
+        )
+      : await pool.query(
+          `SELECT id, similar_reports FROM "${publisherCode}_report" WHERE id = $1 AND active = true LIMIT 1`,
+          [parseInt(newReportId, 10)],
+        );
+
+    if (targetRes.rows.length === 0) {
+      return { linked: false, reason: "target_inactive_or_missing" };
+    }
+
+    // 3. Find up to 3 active sibling reports previously discovered on the same Report B
+    const siblingRes = await pool.query(
+      `
+      SELECT published_report_id
+      FROM "GSCKeywords"
+      WHERE publisher_code = $1
+        AND source_report_id = $2
+        AND status = 'approved'
+        AND published_report_id IS NOT NULL
+        AND published_report_id != $3
+      ORDER BY COALESCE(impressions, 0) DESC, id DESC
+      LIMIT 3
+      `,
+      [publisherCode, String(sourceReportId), String(newReportId)],
+    );
+    const siblingIds = siblingRes.rows.map((r) => String(r.published_report_id));
+
+    // Verify siblings are still active
+    let activeSiblingRows = [];
+    if (siblingIds.length > 0) {
+      const sibQuery = isNew
+        ? await pool.query(
+            `SELECT id, similar_reports FROM "report" WHERE publisher_code = $1 AND id = ANY($2::bigint[]) AND active = true`,
+            [publisherCode, siblingIds],
+          )
+        : await pool.query(
+            `SELECT id, similar_reports FROM "${publisherCode}_report" WHERE id = ANY($1::int[]) AND active = true`,
+            [siblingIds.map((x) => parseInt(x, 10))],
+          );
+      activeSiblingRows = sibQuery.rows;
+    }
+
+    const activeSiblingIds = activeSiblingRows.map((r) => String(r.id));
+
+    // 4. Update Report A: link to Report B + siblings
+    const mergedForA = mergeSimilarIds(
+      targetRes.rows[0].similar_reports,
+      [String(sourceReportId), ...activeSiblingIds],
+      newReportId,
+      maxLinks,
+    );
+
+    // 5. Update Report B: link to Report A
+    const mergedForB = mergeSimilarIds(
+      sourceRes.rows[0].similar_reports,
+      [String(newReportId)],
+      sourceReportId,
+      maxLinks,
+    );
+
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+
+      if (isNew) {
+        await client.query(
+          `UPDATE "report" SET similar_reports = $1::${arrayCast} WHERE publisher_code = $2 AND id = $3`,
+          [formatParam(mergedForA), publisherCode, String(newReportId)],
+        );
+        await client.query(
+          `UPDATE "report" SET similar_reports = $1::${arrayCast} WHERE publisher_code = $2 AND id = $3`,
+          [formatParam(mergedForB), publisherCode, String(sourceReportId)],
+        );
+      } else {
+        await client.query(
+          `UPDATE "${publisherCode}_report" SET similar_reports = $1::${arrayCast} WHERE id = $2`,
+          [formatParam(mergedForA), parseInt(newReportId, 10)],
+        );
+        await client.query(
+          `UPDATE "${publisherCode}_report" SET similar_reports = $1::${arrayCast} WHERE id = $2`,
+          [formatParam(mergedForB), parseInt(sourceReportId, 10)],
+        );
+      }
+
+      // Cross-link siblings back to Report A as well
+      for (const sibRow of activeSiblingRows) {
+        const mergedForSib = mergeSimilarIds(
+          sibRow.similar_reports,
+          [String(newReportId)],
+          sibRow.id,
+          maxLinks,
+        );
+        if (isNew) {
+          await client.query(
+            `UPDATE "report" SET similar_reports = $1::${arrayCast} WHERE publisher_code = $2 AND id = $3`,
+            [formatParam(mergedForSib), publisherCode, String(sibRow.id)],
+          );
+        } else {
+          await client.query(
+            `UPDATE "${publisherCode}_report" SET similar_reports = $1::${arrayCast} WHERE id = $2`,
+            [formatParam(mergedForSib), parseInt(sibRow.id, 10)],
+          );
+        }
+      }
+
+      await client.query("COMMIT");
+    } catch (txErr) {
+      await client.query("ROLLBACK").catch(() => {});
+      throw txErr;
+    } finally {
+      client.release();
+    }
+
+    console.log(
+      `🔗 [Cross-Link] [${publisherCode}] Report ${newReportId} ↔ Source ${sourceReportId}${activeSiblingIds.length ? ` (+${activeSiblingIds.length} sibling(s))` : ""} linked via similar_reports (cap ${maxLinks}).`,
+    );
+
+    // Purge source report page cache so Googlebot sees the new link immediately
+    await purgeCache(isNew ? String(sourceReportId) : parseInt(sourceReportId, 10), publisherCode).catch(() => {});
+
+    return {
+      linked: true,
+      reportA: String(newReportId),
+      reportB: String(sourceReportId),
+      siblingsLinked: activeSiblingIds,
+    };
+  } catch (err) {
+    console.error(
+      `⚠️ [Cross-Link] Failed linking ${newReportId} <-> ${sourceReportId} (${publisherCode}):`,
+      err.message,
+    );
+    return { linked: false, reason: err.message };
+  }
+}
+
 export function buildMarketSizeInMillions(historicalData) {
   const today = new Date();
   const currentYear = today.getFullYear();

@@ -216,7 +216,7 @@ Captures weekly & on-demand Google Search Console rank, impression, click, and C
 - **Weekly Schedule & HTTP Trigger:**
   - Embedded in `scripts/cron_worker.js`: runs automatically every **Monday at 02:00 UTC** (`SNAPSHOT_CRON_DAY_UTC=1`, `SNAPSHOT_CRON_HOUR_UTC=2`).
   - HTTP endpoints on `server.js`: `POST /api/snapshot` (authenticated via `API_SECRET_KEY` / `DASHBOARD_API_KEY`) and `GET /api/snapshot/status`.
-- **Dashboard (`D:\ama\amr\app\dashboard\seo-analyser`):**
+- **Dashboard (`D:\ama\amr\app\v2\admin\rank-tracker` — route `/v2/admin/rank-tracker`):**
   - Three modes backed by `/api/seo-analyser/*` (`snapshots`, `pages/[id]`, `keywords/[id]`, `cohort`, `runs`):
     1. **By Report Page:** Grouped page performance with expandable ranking keywords & `PageDrawer`.
     2. **By Keyword:** Individual query rank, deltas, sparklines, low-CTR & cannibalization flags & `KeywordDrawer`.

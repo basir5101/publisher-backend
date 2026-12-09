@@ -1,9 +1,16 @@
 import crypto from "crypto";
 import dotenv from "dotenv";
 import { fileURLToPath } from "url";
-import { DEFAULT_REPORT_PRICE, getNoOfPages, isNewPublisher } from "./constants.js";
+import {
+  DEFAULT_REPORT_PRICE,
+  getKeywordMatchVariants,
+  getNoOfPages,
+  isNewPublisher,
+  isSameMarketTopic,
+} from "./constants.js";
 import pool from "./db.js";
 import { publishNewReport } from "./publish_new_report.js";
+import { linkSimilarReports } from "./report_queries.js";
 
 dotenv.config();
 
@@ -56,6 +63,43 @@ async function ensureUniqueSlug(prefix, baseSlug, isNew) {
 }
 
 /**
+ * Guard against publishing a GSC keyword whose canonical topic matches its source report.
+ */
+async function checkSameAsSourceReport(gscRecord, prefix) {
+  const { market_keyword, source_report_id, source_url } = gscRecord;
+  if (source_url) {
+    try {
+      const m = new URL(source_url).pathname.match(/\/reports\/([^/?#]+)/i);
+      if (m && isSameMarketTopic(market_keyword, decodeURIComponent(m[1]))) {
+        return { same: true, sourceTopic: decodeURIComponent(m[1]) };
+      }
+    } catch {
+      // ignore invalid URL
+    }
+  }
+  if (source_report_id) {
+    const res = isNewPublisher(prefix)
+      ? await pool.query(
+          `SELECT "marketKeyword", slug FROM "report" WHERE publisher_code = $1 AND id = $2 LIMIT 1`,
+          [prefix, String(source_report_id)]
+        )
+      : await pool.query(
+          `SELECT "marketKeyword", slug FROM "${prefix}_report" WHERE id = $1 LIMIT 1`,
+          [parseInt(source_report_id, 10)]
+        );
+    const src = res.rows[0];
+    if (
+      src &&
+      (isSameMarketTopic(market_keyword, src.marketKeyword) ||
+        isSameMarketTopic(market_keyword, src.slug))
+    ) {
+      return { same: true, sourceTopic: src.marketKeyword || src.slug };
+    }
+  }
+  return { same: false };
+}
+
+/**
  * Process a single GSC keyword for a NEW publisher (imd, ira)
  */
 async function publishNewPublisherGSCKeyword(gscRecord, options = {}) {
@@ -68,29 +112,70 @@ async function publishNewPublisherGSCKeyword(gscRecord, options = {}) {
   let reportId = null;
 
   try {
-    // 1. Mark status as 'processing'
+    // 1. Check if keyword matches its own source report topic before publishing
+    const sourceCheck = await checkSameAsSourceReport(gscRecord, publisher_code);
+    if (sourceCheck.same) {
+      console.log(
+        `⏭️ Skipping same-topic duplicate: "${market_keyword}" matches source report "${sourceCheck.sourceTopic}". Marking rejected.`
+      );
+      if (!options.dryRun) {
+        await pool.query(
+          `UPDATE "GSCKeywords" SET status = 'rejected', "updatedAt" = NOW() WHERE id = $1`,
+          [gscId]
+        );
+      }
+      return { success: true, alreadyActive: true };
+    }
+
+    // 2. Mark status as 'processing'
     await pool.query(
       `UPDATE "GSCKeywords" SET status = 'processing', "updatedAt" = NOW() WHERE id = $1`,
       [gscId]
     );
 
-    // 2. Step 1: Upsert into keyword_data
-    console.log(`📝 Upserting into "keyword_data"...`);
-    const kwRes = await pool.query(
+    // 2. Step 1: Lookup or Upsert into keyword_data (case-insensitive first to prevent duplicates)
+    console.log(`📝 Resolving "keyword_data"...`);
+    const existingKwRes = await pool.query(
       `
-      INSERT INTO "keyword_data" ("keyword", "category_slug", "sources", "createdAt", "updatedAt")
-      VALUES ($1, $2, ARRAY['gsc'], NOW(), NOW())
-      ON CONFLICT ("keyword") DO UPDATE 
-        SET "sources" = CASE 
-          WHEN 'gsc' = ANY("keyword_data"."sources") THEN "keyword_data"."sources"
-          ELSE array_append("keyword_data"."sources", 'gsc')
+      SELECT id, keyword FROM "keyword_data"
+      WHERE LOWER(TRIM("keyword")) = LOWER(TRIM($1))
+      LIMIT 1;
+      `,
+      [market_keyword.trim()]
+    );
+
+    let keywordDataId;
+    if (existingKwRes.rows.length > 0) {
+      keywordDataId = existingKwRes.rows[0].id;
+      await pool.query(
+        `
+        UPDATE "keyword_data"
+        SET "sources" = CASE
+          WHEN 'gsc' = ANY("sources") THEN "sources"
+          ELSE array_append("sources", 'gsc')
         END,
         "updatedAt" = NOW()
-      RETURNING id;
-      `,
-      [market_keyword.trim(), category_slug]
-    );
-    const keywordDataId = kwRes.rows[0].id;
+        WHERE id = $1;
+        `,
+        [keywordDataId]
+      );
+    } else {
+      const kwRes = await pool.query(
+        `
+        INSERT INTO "keyword_data" ("keyword", "category_slug", "sources", "createdAt", "updatedAt")
+        VALUES ($1, $2, ARRAY['gsc'], NOW(), NOW())
+        ON CONFLICT ("keyword") DO UPDATE 
+          SET "sources" = CASE 
+            WHEN 'gsc' = ANY("keyword_data"."sources") THEN "keyword_data"."sources"
+            ELSE array_append("keyword_data"."sources", 'gsc')
+          END,
+          "updatedAt" = NOW()
+        RETURNING id;
+        `,
+        [market_keyword.trim(), category_slug]
+      );
+      keywordDataId = kwRes.rows[0].id;
+    }
     console.log(`   ✓ "keyword_data" ID: ${keywordDataId}`);
 
     // 3. Step 2: Resolve categoryId from "category" table
@@ -120,18 +205,33 @@ async function publishNewPublisherGSCKeyword(gscRecord, options = {}) {
       }
     }
 
-    // 4. Step 3: Check if report already exists for this keyword and publisher
+    // 4. Step 3: Check if report already exists (by keyword_data_Id, case-insensitive marketKeyword variants, or slug)
+    const baseSlug = generateSlug(market_keyword);
+    const kwVariants = getKeywordMatchVariants(market_keyword);
     const existingReport = await pool.query(
-      `SELECT id, active FROM "report" WHERE publisher_code = $1 AND "keyword_data_Id" = $2 LIMIT 1`,
-      [publisher_code, keywordDataId]
+      `
+      SELECT id, active, "marketKeyword", slug FROM "report"
+      WHERE publisher_code = $1
+        AND (
+          "keyword_data_Id" = $2
+          OR LOWER(TRIM("marketKeyword")) = ANY($3)
+          OR slug = $4
+          OR slug = $5
+        )
+      ORDER BY active DESC, id ASC
+      LIMIT 1
+      `,
+      [publisher_code, keywordDataId, kwVariants, baseSlug, baseSlug.replace(/-market$/, "")]
     );
 
     if (existingReport.rows.length > 0) {
       reportId = existingReport.rows[0].id;
       if (existingReport.rows[0].active) {
-        console.log(`ℹ️ Report ID: ${reportId} is already ACTIVE in "report". Marking GSCKeyword as approved.`);
+        console.log(
+          `⏭️ Skipping duplicate: Report ID ${reportId} ("${existingReport.rows[0].marketKeyword}") is already ACTIVE in "report". Marking GSCKeyword as rejected.`
+        );
         await pool.query(
-          `UPDATE "GSCKeywords" SET status = 'approved', "updatedAt" = NOW() WHERE id = $1`,
+          `UPDATE "GSCKeywords" SET status = 'rejected', "updatedAt" = NOW() WHERE id = $1`,
           [gscId]
         );
         return { success: true, reportId, alreadyActive: true };
@@ -139,7 +239,6 @@ async function publishNewPublisherGSCKeyword(gscRecord, options = {}) {
       console.log(`ℹ️ Found existing inactive draft in "report" with ID: ${reportId}`);
     } else {
       // 5. Step 4: Insert draft row into "report"
-      const baseSlug = generateSlug(market_keyword);
       const uniqueSlug = await ensureUniqueSlug(publisher_code, baseSlug, true);
       const pages = parseInt(getNoOfPages(), 10);
 
@@ -204,9 +303,17 @@ async function publishNewPublisherGSCKeyword(gscRecord, options = {}) {
     if (isPublished) {
       console.log(`🎉 SUCCESS! Report ID: ${reportId} is published (active = true).`);
       await pool.query(
-        `UPDATE "GSCKeywords" SET status = 'approved', "updatedAt" = NOW() WHERE id = $1`,
-        [gscId]
+        `UPDATE "GSCKeywords" SET status = 'approved', published_report_id = $2, "updatedAt" = NOW() WHERE id = $1`,
+        [gscId, reportId]
       );
+      if (gscRecord.source_report_id) {
+        await linkSimilarReports({
+          publisherCode: publisher_code,
+          newReportId: reportId,
+          sourceReportId: gscRecord.source_report_id,
+          maxLinks: 10,
+        });
+      }
       return { success: true, reportId };
     } else {
       throw new Error(`Report ID: ${reportId} was not activated during publishNewReport.`);
@@ -234,7 +341,22 @@ async function publishLegacyPublisherGSCKeyword(gscRecord, options = {}) {
   let reportId = null;
 
   try {
-    // 1. Mark status as 'processing'
+    // 1. Check if keyword matches its own source report topic before publishing
+    const sourceCheck = await checkSameAsSourceReport(gscRecord, prefix);
+    if (sourceCheck.same) {
+      console.log(
+        `⏭️ Skipping same-topic duplicate: "${market_keyword}" matches source report "${sourceCheck.sourceTopic}". Marking rejected.`
+      );
+      if (!options.dryRun) {
+        await pool.query(
+          `UPDATE "GSCKeywords" SET status = 'rejected', "updatedAt" = NOW() WHERE id = $1`,
+          [gscId]
+        );
+      }
+      return { success: true, alreadyActive: true };
+    }
+
+    // 2. Mark status as 'processing'
     await pool.query(
       `UPDATE "GSCKeywords" SET status = 'processing', "updatedAt" = NOW() WHERE id = $1`,
       [gscId]
@@ -260,13 +382,26 @@ async function publishLegacyPublisherGSCKeyword(gscRecord, options = {}) {
       if (fallbackCat.rows.length > 0) categoryId = fallbackCat.rows[0].id;
     }
 
-    // 3. Check if report already exists in ${prefix}_report
-    const existing = await pool.query(
-      `SELECT id, active, slug FROM "${prefix}_report" WHERE "marketKeyword" = $1 LIMIT 1`,
-      [market_keyword.trim()]
-    );
-
+    // 3. Check if report already exists in ${prefix}_report (case-insensitive variants + slug pattern)
     const baseSlug = generateSlug(market_keyword);
+    const slugNoMarket = baseSlug.replace(/-market$/, "");
+    const escapedSlug = baseSlug.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const escapedSlugNoMarket = slugNoMarket.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const kwVariants = getKeywordMatchVariants(market_keyword);
+    const existing = await pool.query(
+      `
+      SELECT id, active, slug, "marketKeyword"
+      FROM "${prefix}_report"
+      WHERE LOWER(TRIM("marketKeyword")) = ANY($1)
+         OR slug = $2
+         OR slug = $3
+         OR slug ~ ('^' || $4 || '-[0-9]+$')
+         OR slug ~ ('^' || $5 || '-[0-9]+$')
+      ORDER BY active DESC, id ASC
+      LIMIT 1
+      `,
+      [kwVariants, baseSlug, slugNoMarket, escapedSlug, escapedSlugNoMarket]
+    );
 
     if (existing.rows.length > 0) {
       reportId = existing.rows[0].id;
@@ -281,9 +416,11 @@ async function publishLegacyPublisherGSCKeyword(gscRecord, options = {}) {
         console.log(`   ✓ Corrected slug in "${prefix}_report" to "${legacySlug}"`);
       }
       if (existing.rows[0].active) {
-        console.log(`ℹ️ Report ID: ${reportId} already ACTIVE in "${prefix}_report". Marking approved.`);
+        console.log(
+          `⏭️ Skipping duplicate: Report ID ${reportId} ("${existing.rows[0].marketKeyword}") is already ACTIVE in "${prefix}_report". Marking GSCKeyword as rejected.`
+        );
         await pool.query(
-          `UPDATE "GSCKeywords" SET status = 'approved', "updatedAt" = NOW() WHERE id = $1`,
+          `UPDATE "GSCKeywords" SET status = 'rejected', "updatedAt" = NOW() WHERE id = $1`,
           [gscId]
         );
         return { success: true, reportId, alreadyActive: true };
@@ -309,7 +446,7 @@ async function publishLegacyPublisherGSCKeyword(gscRecord, options = {}) {
           "createdAt",
           "updatedAt"
         )
-        VALUES ($1, $2, $3, 'not available', '{}'::jsonb, $4::jsonb, $5, $6, false, NOW(), NOW())
+        VALUES ($1, $2, $3, 'GSC', '{}'::jsonb, $4::jsonb, $5, $6, false, NOW(), NOW())
         RETURNING id;
         `,
         [reportIdUuid, market_keyword.trim(), baseSlug, JSON.stringify(DEFAULT_REPORT_PRICE), pages, categoryId]
@@ -370,9 +507,17 @@ async function publishLegacyPublisherGSCKeyword(gscRecord, options = {}) {
     if (checkActive.rows[0]?.active === true) {
       console.log(`🎉 SUCCESS! Report ID: ${reportId} is published in "${prefix}_report".`);
       await pool.query(
-        `UPDATE "GSCKeywords" SET status = 'approved', "updatedAt" = NOW() WHERE id = $1`,
-        [gscId]
+        `UPDATE "GSCKeywords" SET status = 'approved', published_report_id = $2, "updatedAt" = NOW() WHERE id = $1`,
+        [gscId, reportId]
       );
+      if (gscRecord.source_report_id) {
+        await linkSimilarReports({
+          publisherCode: prefix,
+          newReportId: reportId,
+          sourceReportId: gscRecord.source_report_id,
+          maxLinks: 10,
+        });
+      }
       return { success: true, reportId };
     } else {
       throw new Error(`Report ID: ${reportId} was not activated in "${prefix}_report".`);
@@ -411,13 +556,14 @@ export async function publishFromGSC(options = {}) {
     queryText = `SELECT * FROM "GSCKeywords" WHERE id = $1`;
     params = [options.id];
   } else {
+    const fetchLimit = Math.min(100, Math.max(limit * 5, limit));
     queryText = `
       SELECT * FROM "GSCKeywords" 
       WHERE publisher_code = $1 AND status = 'pending'
-      ORDER BY id ASC 
+      ORDER BY COALESCE(impressions, 0) DESC, id ASC 
       LIMIT $2
     `;
-    params = [publisherCode, limit];
+    params = [publisherCode, fetchLimit];
   }
 
   const res = await pool.query(queryText, params);
@@ -425,23 +571,32 @@ export async function publishFromGSC(options = {}) {
 
   if (records.length === 0) {
     console.log(`ℹ️ No pending keywords found in "GSCKeywords" for publisher: ${publisherCode}`);
-    return { processed: 0, successful: 0, failed: 0 };
+    return { processed: 0, successful: 0, skipped: 0, failed: 0 };
   }
 
-  console.log(`📋 Found ${records.length} pending keyword(s) to publish.`);
+  console.log(`📋 Found ${records.length} candidate pending keyword(s) (target publish limit: ${limit}).`);
 
   let successful = 0;
+  let skipped = 0;
   let failed = 0;
+  let processed = 0;
 
   for (let i = 0; i < records.length; i++) {
+    if (!options.id && successful >= limit) {
+      break;
+    }
+
     const record = records[i];
+    processed++;
     console.log(`\n👉 Processing ${i + 1}/${records.length} (GSC ID: ${record.id})`);
 
     const result = isNew
       ? await publishNewPublisherGSCKeyword(record, options)
       : await publishLegacyPublisherGSCKeyword(record, options);
 
-    if (result.success) {
+    if (result.alreadyActive) {
+      skipped++;
+    } else if (result.success) {
       successful++;
     } else {
       failed++;
@@ -450,12 +605,13 @@ export async function publishFromGSC(options = {}) {
 
   console.log(`\n============================================================`);
   console.log(`🏁 Summary for ${publisherCode.toUpperCase()}:`);
-  console.log(`   - Total Processed: ${records.length}`);
-  console.log(`   - Successful: ${successful}`);
+  console.log(`   - Total Processed: ${processed}`);
+  console.log(`   - Newly Published: ${successful}`);
+  console.log(`   - Skipped (Already Active): ${skipped}`);
   console.log(`   - Failed: ${failed}`);
   console.log(`============================================================\n`);
 
-  return { processed: records.length, successful, failed };
+  return { processed, successful, skipped, failed };
 }
 
 // ── CLI Execution ────────────────────────────────────────────────────────────

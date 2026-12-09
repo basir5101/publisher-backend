@@ -90,3 +90,93 @@ export const DEFAULT_REPORT_PRICE = {
 export function getNoOfPages() {
   return String(Math.floor(Math.random() * (280 - 180 + 1)) + 180);
 }
+
+const CANONICAL_NOISE_WORDS = new Set([
+  "market", "markets", "industry", "industries", "report", "reports",
+  "size", "share", "forecast", "forecasts", "trends", "trend", "growth",
+  "outlook", "analysis", "research", "overview", "global",
+  "and", "the", "of", "in", "for", "with", "by", "on", "to", "a", "an",
+]);
+
+const DEMONYM_REPLACEMENTS = [
+  [/\bunited states of america\b|\bunited states\b|\busa\b|\bamerican\b/g, "us"],
+  [/\bunited kingdom\b|\bbritish\b/g, "uk"],
+  [/\begyptian\b/g, "egypt"],
+  [/\bjapanese\b/g, "japan"],
+  [/\bchinese\b/g, "china"],
+  [/\bindian\b/g, "india"],
+  [/\bgerman\b/g, "germany"],
+  [/\bfrench\b/g, "france"],
+  [/\bitalian\b/g, "italy"],
+  [/\bspanish\b/g, "spain"],
+  [/\bcanadian\b/g, "canada"],
+  [/\baustralian\b/g, "australia"],
+  [/\bbrazilian\b/g, "brazil"],
+  [/\bkorean\b/g, "korea"],
+  [/\bmexican\b/g, "mexico"],
+  [/\bsaudi\b/g, "ksa"],
+];
+
+/**
+ * Return lowercase exact variants with and without trailing "market"
+ * so DB checks match legacy reports that omit "Market" (e.g. "Cyanine Dye").
+ */
+export function getKeywordMatchVariants(keyword) {
+  if (!keyword || typeof keyword !== "string") return [];
+  const lower = keyword.trim().toLowerCase().replace(/\s+/g, " ");
+  if (!lower) return [];
+  const withoutMarket = lower.replace(/\s+markets?$/i, "").trim();
+  const variants = new Set([lower]);
+  if (withoutMarket) {
+    variants.add(withoutMarket);
+    variants.add(`${withoutMarket} market`);
+  }
+  return Array.from(variants);
+}
+
+/**
+ * Normalize a market keyword or URL slug into a compact canonical token string
+ * to detect same-market duplicates (plural/singular, hyphens, "and", "market", demonyms).
+ */
+export function canonicalizeMarketTopic(input) {
+  if (!input || typeof input !== "string") return "";
+  let text = input
+    .toLowerCase()
+    .trim()
+    .replace(/-\d+$/, "") // strip trailing legacy -<id> from URL slugs
+    .replace(/\([^)]*\)/g, " "); // strip parenthetical acronyms like (DMDS), (PAT), (UTI)
+
+  for (const [pattern, replacement] of DEMONYM_REPLACEMENTS) {
+    text = text.replace(pattern, replacement);
+  }
+
+  // Normalize British/US spelling variants (e.g. disulphide -> disulfide)
+  text = text.replace(/ph/g, "f");
+
+  const tokens = text
+    .replace(/[^a-z0-9]+/g, " ")
+    .trim()
+    .split(/\s+/)
+    .filter((t) => t && !CANONICAL_NOISE_WORDS.has(t))
+    .map((t) => {
+      if (t.endsWith("ies") && t.length > 4) return `${t.slice(0, -3)}y`;
+      if (
+        t.endsWith("s") &&
+        !t.endsWith("ss") &&
+        !t.endsWith("us") &&
+        !t.endsWith("is") &&
+        t.length > 3
+      ) {
+        return t.slice(0, -1);
+      }
+      return t;
+    });
+
+  return tokens.join("");
+}
+
+export function isSameMarketTopic(a, b) {
+  const ca = canonicalizeMarketTopic(a);
+  const cb = canonicalizeMarketTopic(b);
+  return Boolean(ca && cb && ca === cb);
+}

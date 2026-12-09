@@ -4,6 +4,7 @@ import { realpathSync } from "fs";
 import { fileURLToPath } from "url";
 import { runSnapshots } from "./gap_finder.js";
 import { publishNewReport } from "./publish_new_report.js";
+import { syncAllPublishersFromGSC } from "./sync_gsc_keywords.js";
 
 dotenv.config();
 
@@ -374,9 +375,15 @@ export async function triggerSitemapGeneration() {
 
 let lastSitemapTriggerKey = "";
 let lastSnapshotTriggerKey = "";
+let lastGscSyncTriggerKey = "";
 
 const SNAPSHOT_CRON_DAY_UTC = parseInt(process.env.SNAPSHOT_CRON_DAY_UTC ?? "1", 10); // 1 = Monday
 const SNAPSHOT_CRON_HOUR_UTC = parseInt(process.env.SNAPSHOT_CRON_HOUR_UTC ?? "2", 10); // 02:00 UTC
+
+const GSC_SYNC_CRON_DAY_UTC = parseInt(process.env.GSC_SYNC_CRON_DAY_UTC ?? "0", 10); // 0 = Sunday
+const GSC_SYNC_CRON_HOUR_UTC = parseInt(process.env.GSC_SYNC_CRON_HOUR_UTC ?? "3", 10); // 03:00 UTC
+const GSC_SYNC_LOOKBACK_DAYS = parseInt(process.env.GSC_SYNC_DAYS ?? "7", 10);
+const GSC_SYNC_MAX_KEYWORDS = parseInt(process.env.GSC_SYNC_LIMIT ?? "140", 10);
 
 export const snapshotRunnerState = {
   running: false,
@@ -385,6 +392,48 @@ export const snapshotRunnerState = {
   lastTrigger: null,
   lastError: null,
 };
+
+export const gscSyncRunnerState = {
+  running: false,
+  lastStartedAt: null,
+  lastFinishedAt: null,
+  lastTrigger: null,
+  lastError: null,
+};
+
+export async function triggerGscKeywordSyncJob({
+  days = GSC_SYNC_LOOKBACK_DAYS,
+  limit = GSC_SYNC_MAX_KEYWORDS,
+  publisher = null,
+  dryRun = false,
+  trigger = "WEEKLY_CRON",
+} = {}) {
+  if (gscSyncRunnerState.running) {
+    return { started: false, reason: "already_running", state: gscSyncRunnerState };
+  }
+
+  gscSyncRunnerState.running = true;
+  gscSyncRunnerState.lastStartedAt = new Date().toISOString();
+  gscSyncRunnerState.lastTrigger = trigger;
+  gscSyncRunnerState.lastError = null;
+
+  try {
+    const results = await syncAllPublishersFromGSC({
+      days,
+      limit,
+      publisher,
+      dryRun,
+    });
+    gscSyncRunnerState.lastFinishedAt = new Date().toISOString();
+    return { started: true, results, state: gscSyncRunnerState };
+  } catch (err) {
+    gscSyncRunnerState.lastError = err.message || String(err);
+    gscSyncRunnerState.lastFinishedAt = new Date().toISOString();
+    throw err;
+  } finally {
+    gscSyncRunnerState.running = false;
+  }
+}
 
 export async function triggerSnapshotJob({
   publisher = "all",
@@ -440,6 +489,9 @@ export function startMinuteDispatcher(options = {}) {
   console.log(
     `📸 Weekly GSC snapshot scheduled for UTC day ${SNAPSHOT_CRON_DAY_UTC} at ${String(SNAPSHOT_CRON_HOUR_UTC).padStart(2, "0")}:00 UTC.\n`,
   );
+  console.log(
+    `🔎 Weekly GSC keyword harvester scheduled for UTC day ${GSC_SYNC_CRON_DAY_UTC} at ${String(GSC_SYNC_CRON_HOUR_UTC).padStart(2, "0")}:00 UTC (lookback: ${GSC_SYNC_LOOKBACK_DAYS}d, cap: ${GSC_SYNC_MAX_KEYWORDS}/publisher).\n`,
+  );
 
   // Check every 30 seconds to accurately catch minute transitions
   tickTimer = setInterval(async () => {
@@ -447,6 +499,28 @@ export function startMinuteDispatcher(options = {}) {
       const now = new Date();
       const currentMinute = now.getMinutes();
       const currentHour = now.getHours(); // Local server time (0-23)
+
+      // Weekly GSC Keyword Sync (default: Sunday 03:00 UTC)
+      if (
+        now.getUTCDay() === GSC_SYNC_CRON_DAY_UTC &&
+        now.getUTCHours() === GSC_SYNC_CRON_HOUR_UTC &&
+        now.getUTCMinutes() === 0
+      ) {
+        const gscKey = `${now.getUTCFullYear()}-${now.getUTCMonth() + 1}-${now.getUTCDate()}`;
+        if (lastGscSyncTriggerKey !== gscKey) {
+          lastGscSyncTriggerKey = gscKey;
+          console.log(
+            `\n🔎 [${now.toISOString()}] Scheduled Weekly GSC Keyword Sync started across all publishers.`,
+          );
+          triggerGscKeywordSyncJob({
+            days: GSC_SYNC_LOOKBACK_DAYS,
+            limit: GSC_SYNC_MAX_KEYWORDS,
+            trigger: "WEEKLY_CRON",
+          }).catch((err) => {
+            console.error(`❌ Error in weekly GSC keyword sync:`, err.message || err);
+          });
+        }
+      }
 
       // Weekly GSC Snapshot (default: Monday 02:00 UTC)
       if (
@@ -588,6 +662,10 @@ if (isInvokedDirectly) {
     flags.includes("--sitemap") ||
     args.includes("--sitemap") ||
     nonFlagArgs[0] === "sitemap";
+  const isSyncGsc =
+    flags.includes("--sync-gsc") ||
+    args.includes("--sync-gsc") ||
+    nonFlagArgs[0] === "sync-gsc";
   const overrideLimitArg = flags.find((a) => a.startsWith("--limit="));
   const providerFlag = flags
     .find((a) => a.startsWith("--provider="))
@@ -595,7 +673,21 @@ if (isInvokedDirectly) {
   const modelFlag = flags.find((a) => a.startsWith("--model="))?.split("=")[1];
   const modeFlag = flags.find((a) => a.startsWith("--mode="))?.split("=")[1];
 
-  if (isSitemap) {
+  if (isSyncGsc) {
+    (async () => {
+      console.log(`\n======================================================`);
+      console.log(`🔎 Manual GSC Keyword Sync Triggered`);
+      console.log(`======================================================\n`);
+      const result = await triggerGscKeywordSyncJob({
+        dryRun: flags.includes("--dry-run"),
+        trigger: "MANUAL_CLI",
+      });
+      process.exit(result.started ? 0 : 1);
+    })().catch((err) => {
+      console.error("❌ GSC Keyword Sync failed:", err);
+      process.exit(1);
+    });
+  } else if (isSitemap) {
     (async () => {
       console.log(`\n======================================================`);
       console.log(`🗺️ Manual Sitemap Generation Triggered`);
