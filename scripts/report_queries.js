@@ -677,7 +677,26 @@ async function queryLegacyPublisherReports(reportTable, limit, targetMode) {
   }
 
   // New publish mode for legacy publisher: staged index-driven queries so large tables (dim/amr/mra) stay fast
+  const crmStages =
+    publisherPrefix === "dir"
+      ? [
+          {
+            label: "DIR CRM Priority Keywords (after GSC)",
+            fromSql: `
+              FROM "keyword_data" kd
+              JOIN "${reportTable}" r ON r."marketKeyword" = kd.keyword
+              LEFT JOIN keyword_metrics km ON km.keyword = r."marketKeyword"
+            `,
+            filterSql: `'CRM' = ANY(kd.sources)`,
+            driverOrderSql: `COALESCE(km.search_volume, 0) DESC, ${WORD_COUNT_SQL('r."marketKeyword"')} DESC, r.id ASC`,
+            rankOrderSql: `search_volume DESC, word_count DESC, id ASC`,
+            selectMetricsSql: `COALESCE(km.search_volume, 0) AS search_volume, COALESCE(km.cpc, 0) AS cpc, ${WORD_COUNT_SQL('r."marketKeyword"')} AS word_count`,
+          },
+        ]
+      : [];
+
   const stages = [
+    ...crmStages,
     {
       label: "Tier 1 Long-Tail (>=4 words, vol >= 100)",
       filterSql: `km.search_volume >= 100 AND ${WORD_COUNT_SQL("km.keyword")} >= 4`,
@@ -720,6 +739,19 @@ async function queryLegacyPublisherReports(reportTable, limit, targetMode) {
     const excludeIds = Array.from(seenIds);
     const excludeClause = excludeIds.length > 0 ? `AND NOT (r.id = ANY($2::int[]))` : "";
     const params = excludeIds.length > 0 ? [remaining, excludeIds] : [remaining];
+    const fromSql =
+      stage.fromSql ||
+      `
+        FROM keyword_metrics km
+        JOIN "${reportTable}" r ON r."marketKeyword" = km.keyword
+      `;
+    const selectMetricsSql =
+      stage.selectMetricsSql ||
+      `
+        km.search_volume,
+        km.cpc,
+        ${WORD_COUNT_SQL("km.keyword")} AS word_count
+      `;
 
     const res = await pool.query(
       `
@@ -728,12 +760,10 @@ async function queryLegacyPublisherReports(reportTable, limit, targetMode) {
           r.id,
           r.active,
           r."marketKeyword",
+          r.slug,
           r."categoryId",
-          km.search_volume,
-          km.cpc,
-          ${WORD_COUNT_SQL("km.keyword")} AS word_count
-        FROM keyword_metrics km
-        JOIN "${reportTable}" r ON r."marketKeyword" = km.keyword
+          ${selectMetricsSql}
+        ${fromSql}
         WHERE r.active = false
           AND COALESCE(r."skipEngine", false) = false
           AND NOT EXISTS (
@@ -760,7 +790,9 @@ async function queryLegacyPublisherReports(reportTable, limit, targetMode) {
       SELECT
         id,
         active,
-        "marketKeyword"
+        "marketKeyword",
+        slug,
+        "categoryId"
       FROM Ranked
       ORDER BY rn ASC, ${stage.rankOrderSql}
       LIMIT $1;
