@@ -656,6 +656,39 @@ Return your response AS PURE JSON in this exact format:
 No JSON codeblock backticks. Format as 100% valid JSON.`;
 }
 
+function buildGscQueriesSection(gscQueries) {
+  if (!Array.isArray(gscQueries) || gscQueries.length === 0) return "";
+  const lines = gscQueries
+    .slice(0, 12)
+    .map((q) => {
+      const impStr = q.impressions != null ? `${q.impressions} imp` : "high-demand query";
+      const posStr = q.position != null ? `, avg pos ${q.position}` : "";
+      return `- "${q.keyword}" (${impStr}${posStr})`;
+    })
+    .join("\n");
+
+  return `
+
+**REAL GOOGLE SEARCH CONSOLE DEMAND TO CAPTURE (CRITICAL SEO UPGRADE):**
+Real enterprise searchers are finding this domain using these exact Google queries:
+${lines}
+
+How to satisfy these queries naturally inside your output:
+1. Ensure every key sub-topic, segment, application, or phrasing reflected above is substantively covered with concrete data inside "rd_content" (within relevant ## / ### sections or tables—no keyword stuffing).
+2. Include 2-3 dedicated Q&As inside "faq" that directly answer the commercial questions implied by the highest-impression queries above.
+3. Make sure "metadata.title" and "metadata.meta_description" align closely with the primary high-impression query while showcasing market value / CAGR.`;
+}
+
+function injectGscQueriesSection(promptText, gscQueries) {
+  const section = buildGscQueriesSection(gscQueries);
+  if (!section) return promptText;
+  const marker = "Return your response AS PURE JSON in this exact format:";
+  if (promptText.includes(marker)) {
+    return promptText.replace(marker, `${section.trimStart()}\n\n${marker}`);
+  }
+  return `${promptText}\n${section}`;
+}
+
 /**
  * Select the appropriate prompt based on publisher and active count in other publishers.
  */
@@ -666,17 +699,19 @@ export function selectPromptForReport({
   primaryEvidenceContent,
   customSegments,
   activeOtherPublishersCount = 0,
+  gscQueries = [],
 }) {
   const segmentsInstruction = buildSegmentsInstruction(prefix, customSegments);
 
   if (!isNewPublisher(prefix)) {
+    const rawPrompt = buildLegacyPrompt({
+      keyword,
+      allCompetitorContent,
+      primaryEvidenceContent,
+      segmentsInstruction,
+    });
     return {
-      prompt: buildLegacyPrompt({
-        keyword,
-        allCompetitorContent,
-        primaryEvidenceContent,
-        segmentsInstruction,
-      }),
+      prompt: injectGscQueriesSection(rawPrompt, gscQueries),
       promptName: "Legacy Publisher Prompt",
       promptIndex: 0,
     };
@@ -706,13 +741,15 @@ export function selectPromptForReport({
   const promptIndex = activeOtherPublishersCount % variations.length;
   const selected = variations[promptIndex];
 
+  const rawPrompt = selected.builder({
+    keyword,
+    allCompetitorContent,
+    primaryEvidenceContent,
+    segmentsInstruction,
+  });
+
   return {
-    prompt: selected.builder({
-      keyword,
-      allCompetitorContent,
-      primaryEvidenceContent,
-      segmentsInstruction,
-    }),
+    prompt: injectGscQueriesSection(rawPrompt, gscQueries),
     promptName: selected.name,
     promptIndex: promptIndex + 1,
   };

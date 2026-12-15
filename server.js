@@ -2,11 +2,13 @@ import dotenv from "dotenv";
 import http from "node:http";
 import { publishNewReport } from "./scripts/publish_new_report.js";
 import {
+  executeTranslationJob,
   snapshotRunnerState,
   startMinuteDispatcher,
   triggerSitemapGeneration,
   triggerSnapshotJob,
 } from "./scripts/cron_worker.js";
+import { ALLOWED_TRANSLATE_PUBLISHERS } from "./scripts/translate_reports.js";
 import { isNewPublisher } from "./scripts/constants.js";
 
 dotenv.config();
@@ -235,7 +237,73 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
-  // 6. 404 for unknown routes
+  // 6. Translation Endpoint (Restricted strictly to publisher "dir")
+  if (req.method === "POST" && url.pathname === "/api/translate") {
+    const authHeader = req.headers["authorization"];
+    const xApiKey = req.headers["x-api-key"];
+    const token =
+      authHeader && authHeader.startsWith("Bearer ")
+        ? authHeader.slice(7)
+        : xApiKey;
+
+    if (API_SECRET && token !== API_SECRET) {
+      return sendJSON(res, 401, {
+        error: "Unauthorized",
+        message:
+          "Invalid or missing API key in Authorization or X-API-Key header.",
+      });
+    }
+
+    try {
+      const body = await parseBody(req);
+      const prefix = String(body.prefix || "dir").trim().toLowerCase();
+      if (!ALLOWED_TRANSLATE_PUBLISHERS.has(prefix)) {
+        return sendJSON(res, 400, {
+          error: "Bad Request",
+          message: `Translation is restricted to publishers [${[...ALLOWED_TRANSLATE_PUBLISHERS].join(", ")}] (received "${prefix}").`,
+        });
+      }
+
+      const limit = Math.max(1, parseInt(body.limit, 10) || 6);
+      const ids = Array.isArray(body.ids)
+        ? body.ids.map((n) => parseInt(n, 10)).filter((n) => Number.isInteger(n) && n > 0)
+        : body.id
+          ? [parseInt(body.id, 10)].filter((n) => Number.isInteger(n) && n > 0)
+          : [];
+      const locales = Array.isArray(body.locales) && body.locales.length > 0
+        ? body.locales.map((l) => String(l).trim().toLowerCase()).filter(Boolean)
+        : body.locale
+          ? [String(body.locale).trim().toLowerCase()]
+          : null;
+
+      sendJSON(res, 202, {
+        success: true,
+        message: ids.length > 0
+          ? `Translation job accepted for [${prefix}] IDs: ${ids.join(", ")}. Running in background.`
+          : `Translation job accepted for [${prefix}] (limit: ${limit}). Running in background.`,
+        data: {
+          prefix,
+          limit,
+          ids,
+          locales: locales || ["ja", "de"],
+          acceptedAt: new Date().toISOString(),
+        },
+      });
+
+      executeTranslationJob(prefix, limit, {
+        ...(ids.length > 0 ? { ids } : {}),
+        ...(locales ? { locales } : {}),
+        ...(body.model ? { translateModel: body.model } : {}),
+      }).catch((err) => {
+        console.error("❌ [API Translate] Error:", err.message || err);
+      });
+    } catch (err) {
+      return sendJSON(res, 400, { error: "Bad Request", message: err.message });
+    }
+    return;
+  }
+
+  // 7. 404 for unknown routes
   sendJSON(res, 404, { error: "Not Found", path: url.pathname });
 });
 
@@ -244,6 +312,7 @@ server.listen(PORT, () => {
     `\n🚀 Publishing Trigger Server running at http://localhost:${PORT}`,
   );
   console.log(`   Endpoint: POST http://localhost:${PORT}/api/publish`);
+  console.log(`   Endpoint: POST http://localhost:${PORT}/api/translate`);
   console.log(`   Endpoint: POST http://localhost:${PORT}/api/sitemap/generate`);
   console.log(`   Endpoint: POST http://localhost:${PORT}/api/snapshot`);
   console.log(`   Endpoint: GET  http://localhost:${PORT}/api/snapshot/status`);

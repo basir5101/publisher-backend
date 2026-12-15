@@ -1,5 +1,11 @@
 import axios from "axios";
-import { DEFAULT_REPORT_PRICE, getNoOfPages, isNewPublisher } from "./constants.js";
+import {
+  DEFAULT_REPORT_PRICE,
+  getKeywordMatchVariants,
+  getNoOfPages,
+  isNewPublisher,
+  isSameMarketTopic,
+} from "./constants.js";
 import pool from "./db.js";
 
 const WORD_COUNT_SQL = (colExpr) =>
@@ -52,8 +58,440 @@ const NEW_PUBLISHER_CROSS_COUNT_SQL = `
   ), ARRAY[]::text[]) AS published_publishers
 `;
 
+/**
+ * Prioritize aged (>3 months) active reports for --mode=update using live GSC signals:
+ * 1. Consolidated Winners flagged with rd_update_metadata.needs_priority_refresh = true (legacy)
+ * 2. Priority 1: Page 2-5 Striking Zone (pos 8-30 with high impressions; protects Top-3 clickers)
+ * 3. Priority 2: Unindexed aged reports (0 GSC) whose keyword ranks on another active report
+ * 4. Fallback: existing keyword_metrics Tier 1/2 aging queue
+ */
+async function queryGscPriorityUpdateReports(prefix, limit, isNew) {
+  const collected = [];
+  const seenIds = new Set();
+
+  const pushUnique = (rows) => {
+    for (const r of rows) {
+      const sid = String(r.id);
+      if (seenIds.has(sid)) continue;
+      seenIds.add(sid);
+      collected.push(r);
+      if (collected.length >= limit) break;
+    }
+  };
+
+  // Stage 1: Consolidated Winners flagged for priority refresh (legacy tables have rd_update_metadata)
+  if (!isNew && collected.length < limit) {
+    const remaining = limit - collected.length;
+    const res1 = await pool.query(
+      `
+      SELECT
+        r.id,
+        r.active,
+        r."marketKeyword",
+        r.slug,
+        r."categoryId",
+        'consolidated_winner'::text AS upgrade_tier,
+        NULL::text AS link_source_report_id,
+        NULL::text AS discovery_keyword,
+        COALESCE(tp.total_impressions, 0)::int AS gsc_impressions,
+        tp.best_position AS gsc_best_position
+      FROM "${prefix}_report" r
+      LEFT JOIN seo_tracked_page tp
+        ON tp.publisher_code = $1
+       AND tp.slug = r.slug
+       AND tp.locale = 'en'
+      WHERE r.active = true
+        AND r."updatedAt" < NOW() - INTERVAL '3 months'
+        AND COALESCE((r.rd_update_metadata->>'needs_priority_refresh')::boolean, false) = true
+        AND NOT (COALESCE(tp.best_position, 99) <= 3 AND COALESCE(tp.total_clicks, 0) > 0)
+      ORDER BY COALESCE(tp.total_impressions, 0) DESC, r."updatedAt" ASC
+      LIMIT $2;
+      `,
+      [prefix, remaining],
+    );
+    pushUnique(res1.rows);
+  }
+
+  // Stage 2: Priority 1 — Striking Zone (Pos 8-30) driven from indexed seo_tracked_page
+  if (collected.length < limit) {
+    const remaining = limit - collected.length;
+    const excludeIds = Array.from(seenIds);
+    let res2;
+
+    if (isNew) {
+      res2 = await pool.query(
+        `
+        SELECT
+          r.id,
+          r.active,
+          r."marketKeyword",
+          r.slug,
+          r."content_key",
+          r."categoryId",
+          r."keyword_data_Id",
+          'priority_1_striking'::text AS upgrade_tier,
+          NULL::text AS link_source_report_id,
+          NULL::text AS discovery_keyword,
+          tp.total_impressions::int AS gsc_impressions,
+          tp.weighted_avg_position AS gsc_avg_position,
+          tp.best_position AS gsc_best_position,
+          ${NEW_PUBLISHER_CROSS_COUNT_SQL}
+        FROM seo_tracked_page tp
+        JOIN "report" r
+          ON r.publisher_code = $1
+         AND r.slug = tp.slug
+        WHERE tp.publisher_code = $1
+          AND tp.locale = 'en'
+          AND tp.total_impressions >= 5
+          AND (
+            tp.weighted_avg_position BETWEEN 8 AND 30
+            OR tp.best_position BETWEEN 8 AND 30
+          )
+          AND NOT (COALESCE(tp.best_position, 99) <= 3 AND COALESCE(tp.total_clicks, 0) > 0)
+          AND r.active = true
+          AND r."updatedAt" < NOW() - INTERVAL '3 months'
+          ${excludeIds.length > 0 ? `AND NOT (r.id::text = ANY($3::text[]))` : ""}
+        ORDER BY tp.total_impressions DESC, tp.weighted_avg_position ASC, r."updatedAt" ASC
+        LIMIT $2;
+        `,
+        excludeIds.length > 0 ? [prefix, remaining, excludeIds] : [prefix, remaining],
+      );
+    } else {
+      res2 = await pool.query(
+        `
+        SELECT
+          r.id,
+          r.active,
+          r."marketKeyword",
+          r.slug,
+          r."categoryId",
+          'priority_1_striking'::text AS upgrade_tier,
+          NULL::text AS link_source_report_id,
+          NULL::text AS discovery_keyword,
+          tp.total_impressions::int AS gsc_impressions,
+          tp.weighted_avg_position AS gsc_avg_position,
+          tp.best_position AS gsc_best_position
+        FROM seo_tracked_page tp
+        JOIN "${prefix}_report" r
+          ON r.id = substring(tp.slug FROM '-([0-9]+)$')::int
+         AND r.slug = tp.slug
+        WHERE tp.publisher_code = $1
+          AND tp.locale = 'en'
+          AND tp.slug ~ '-[0-9]+$'
+          AND tp.total_impressions >= 5
+          AND (
+            tp.weighted_avg_position BETWEEN 8 AND 30
+            OR tp.best_position BETWEEN 8 AND 30
+          )
+          AND NOT (COALESCE(tp.best_position, 99) <= 3 AND COALESCE(tp.total_clicks, 0) > 0)
+          AND r.active = true
+          AND r."updatedAt" < NOW() - INTERVAL '3 months'
+          ${excludeIds.length > 0 ? `AND NOT (r.id::text = ANY($3::text[]))` : ""}
+        ORDER BY tp.total_impressions DESC, tp.weighted_avg_position ASC, r."updatedAt" ASC
+        LIMIT $2;
+        `,
+        excludeIds.length > 0 ? [prefix, remaining, excludeIds] : [prefix, remaining],
+      );
+    }
+    pushUnique(res2.rows);
+  }
+
+  // Stage 3: Priority 2 — Aged (>3 months) unindexed active reports whose exact keyword ranks elsewhere
+  if (collected.length < limit) {
+    const remaining = limit - collected.length;
+    const gscRes = await pool.query(
+      `
+      SELECT
+        tk.keyword,
+        tk.normalized_keyword,
+        tk.latest_impressions::int AS impressions,
+        tk.latest_position AS position,
+        tp.slug AS ranking_slug,
+        tp.top_keyword AS ranking_top_keyword
+      FROM seo_tracked_keyword tk
+      JOIN seo_tracked_page tp ON tp.id = tk.page_id
+      WHERE tk.publisher_code = $1
+        AND tk.locale = 'en'
+        AND tp.locale = 'en'
+        AND tk.latest_impressions >= 3
+      ORDER BY tk.latest_impressions DESC
+      LIMIT 600;
+      `,
+      [prefix],
+    );
+
+    if (gscRes.rows.length > 0) {
+      const variantToBestSource = new Map();
+      for (const row of gscRes.rows) {
+        const variants = getKeywordMatchVariants(row.normalized_keyword);
+        for (const v of variants) {
+          if (!variantToBestSource.has(v)) {
+            variantToBestSource.set(v, row);
+          }
+        }
+      }
+
+      const allVariants = Array.from(variantToBestSource.keys());
+      if (allVariants.length > 0) {
+        const excludeIds = Array.from(seenIds);
+        let unindexedRes;
+
+        if (isNew) {
+          unindexedRes = await pool.query(
+            `
+            SELECT
+              r.id,
+              r.active,
+              r."marketKeyword",
+              r.slug,
+              r."content_key",
+              r."categoryId",
+              r."keyword_data_Id",
+              ${NEW_PUBLISHER_CROSS_COUNT_SQL}
+            FROM "report" r
+            WHERE r.publisher_code = $1
+              AND r.active = true
+              AND r."updatedAt" < NOW() - INTERVAL '3 months'
+              AND LOWER(TRIM(r."marketKeyword")) = ANY($2::text[])
+              AND NOT EXISTS (
+                SELECT 1
+                FROM seo_tracked_page tp2
+                WHERE tp2.publisher_code = $1
+                  AND tp2.slug = r.slug
+              )
+              ${excludeIds.length > 0 ? `AND NOT (r.id::text = ANY($3::text[]))` : ""}
+            LIMIT 100;
+            `,
+            excludeIds.length > 0 ? [prefix, allVariants, excludeIds] : [prefix, allVariants],
+          );
+        } else {
+          unindexedRes = await pool.query(
+            `
+            SELECT
+              r.id,
+              r.active,
+              r."marketKeyword",
+              r.slug,
+              r."categoryId"
+            FROM "${prefix}_report" r
+            WHERE r.active = true
+              AND r."updatedAt" < NOW() - INTERVAL '3 months'
+              AND LOWER(TRIM(r."marketKeyword")) = ANY($2::text[])
+              AND NOT EXISTS (
+                SELECT 1
+                FROM seo_tracked_page tp2
+                WHERE tp2.publisher_code = $1
+                  AND tp2.slug = r.slug
+              )
+              ${excludeIds.length > 0 ? `AND NOT (r.id::text = ANY($3::text[]))` : ""}
+            LIMIT 100;
+            `,
+            excludeIds.length > 0 ? [prefix, allVariants, excludeIds] : [prefix, allVariants],
+          );
+        }
+
+        // Pair each unindexed report with its highest-impression non-duplicate ranking source page
+        const pairedCandidates = [];
+        const newRankingSlugsToResolve = new Set();
+
+        for (const r of unindexedRes.rows) {
+          const rVariants = getKeywordMatchVariants(r.marketKeyword);
+          let bestSrc = null;
+          for (const rv of rVariants) {
+            const candidateSrc = variantToBestSource.get(rv);
+            if (
+              candidateSrc &&
+              candidateSrc.ranking_slug !== r.slug &&
+              !isSameMarketTopic(candidateSrc.ranking_slug, r.marketKeyword) &&
+              (!bestSrc || candidateSrc.impressions > bestSrc.impressions)
+            ) {
+              bestSrc = candidateSrc;
+            }
+          }
+          if (!bestSrc) continue;
+
+          let linkSourceId = null;
+          if (!isNew) {
+            const m = String(bestSrc.ranking_slug || "").match(/-(\d+)$/);
+            if (m) linkSourceId = m[1];
+          } else {
+            newRankingSlugsToResolve.add(bestSrc.ranking_slug);
+          }
+
+          pairedCandidates.push({
+            ...r,
+            upgrade_tier: "priority_2_unindexed",
+            link_source_report_id: linkSourceId,
+            link_source_slug: bestSrc.ranking_slug,
+            discovery_keyword: bestSrc.keyword,
+            gsc_impressions: bestSrc.impressions,
+            gsc_best_position: bestSrc.position,
+          });
+        }
+
+        if (isNew && newRankingSlugsToResolve.size > 0) {
+          const srcLookup = await pool.query(
+            `SELECT id::text AS id, slug FROM "report" WHERE publisher_code = $1 AND slug = ANY($2::text[]) AND active = true`,
+            [prefix, Array.from(newRankingSlugsToResolve)],
+          );
+          const slugToId = new Map(srcLookup.rows.map((x) => [x.slug, x.id]));
+          for (const c of pairedCandidates) {
+            if (!c.link_source_report_id) {
+              c.link_source_report_id = slugToId.get(c.link_source_slug) || null;
+            }
+          }
+        }
+
+        pairedCandidates.sort((a, b) => (b.gsc_impressions || 0) - (a.gsc_impressions || 0));
+        pushUnique(pairedCandidates.slice(0, remaining));
+      }
+    }
+  }
+
+  return { collected, seenIds };
+}
+
+/**
+ * Fetch top GSC search queries (own page + any consolidated redirect sources, or Priority 2 discovery)
+ * so update prompts can address real Google Search user intent.
+ */
+export async function fetchGscUpgradeContext({
+  prefix,
+  id,
+  slug,
+  linkSourceReportId = null,
+  discoveryKeyword = null,
+  maxQueries = 12,
+}) {
+  const gscQueries = [];
+  const seenNorm = new Set();
+
+  try {
+    if (slug || id) {
+      const ownRes = await pool.query(
+        `
+        WITH TargetSlugs AS (
+          SELECT $2::text AS slug WHERE $2::text IS NOT NULL AND $2::text <> ''
+          UNION
+          SELECT sr.from_slug
+          FROM seo_report_redirect sr
+          WHERE sr.publisher_code = $1
+            AND sr.to_report_id = $3::bigint
+            AND sr.is_active = true
+        )
+        SELECT
+          tk.keyword,
+          tk.normalized_keyword,
+          ROUND(AVG(tk.latest_position)::numeric, 1)::float8 AS position,
+          SUM(tk.latest_impressions)::int AS impressions,
+          SUM(tk.latest_clicks)::int AS clicks
+        FROM seo_tracked_keyword tk
+        JOIN seo_tracked_page tp ON tp.id = tk.page_id
+        JOIN TargetSlugs ts ON tp.slug = ts.slug
+        WHERE tk.publisher_code = $1
+          AND tp.locale = 'en'
+          AND tk.latest_impressions > 0
+        GROUP BY tk.keyword, tk.normalized_keyword
+        ORDER BY SUM(tk.latest_impressions) DESC, AVG(tk.latest_position) ASC
+        LIMIT $4;
+        `,
+        [prefix, slug || "", String(id || 0), maxQueries],
+      );
+
+      for (const row of ownRes.rows) {
+        const kwClean = String(row.keyword || "").trim();
+        if (
+          !kwClean ||
+          kwClean.length > 100 ||
+          /(?:^|\s)(?:site|inurl|intitle|filetype):/i.test(kwClean)
+        ) {
+          continue;
+        }
+        if (!seenNorm.has(row.normalized_keyword)) {
+          seenNorm.add(row.normalized_keyword);
+          gscQueries.push({
+            keyword: row.keyword,
+            position: row.position,
+            impressions: row.impressions,
+            clicks: row.clicks,
+          });
+        }
+      }
+    }
+
+    if (discoveryKeyword) {
+      const normDisc = String(discoveryKeyword).trim().toLowerCase();
+      if (normDisc && !seenNorm.has(normDisc)) {
+        seenNorm.add(normDisc);
+        gscQueries.unshift({
+          keyword: discoveryKeyword,
+          position: null,
+          impressions: null,
+          clicks: 0,
+        });
+      }
+    }
+
+    // If unindexed Priority 2 report has few/no queries yet, pull closely related queries from ranking source page
+    if (gscQueries.length < 3 && linkSourceReportId && !isNewPublisher(prefix)) {
+      const srcSlugRes = await pool.query(
+        `SELECT slug FROM "${prefix}_report" WHERE id = $1 LIMIT 1`,
+        [parseInt(linkSourceReportId, 10)],
+      );
+      const srcSlug = srcSlugRes.rows[0]?.slug;
+      if (srcSlug) {
+        const srcKwRes = await pool.query(
+          `
+          SELECT tk.keyword, tk.normalized_keyword, tk.latest_position AS position, tk.latest_impressions AS impressions, tk.latest_clicks AS clicks
+          FROM seo_tracked_keyword tk
+          JOIN seo_tracked_page tp ON tp.id = tk.page_id
+          WHERE tk.publisher_code = $1
+            AND tp.slug = $2
+            AND tp.locale = 'en'
+          ORDER BY tk.latest_impressions DESC
+          LIMIT 6;
+          `,
+          [prefix, srcSlug],
+        );
+        for (const row of srcKwRes.rows) {
+          if (gscQueries.length >= maxQueries) break;
+          if (!seenNorm.has(row.normalized_keyword)) {
+            seenNorm.add(row.normalized_keyword);
+            gscQueries.push({
+              keyword: row.keyword,
+              position: Number(row.position || 0),
+              impressions: Number(row.impressions || 0),
+              clicks: Number(row.clicks || 0),
+            });
+          }
+        }
+      }
+    }
+  } catch (err) {
+    console.warn(`⚠️ [GSC Context] Failed loading queries for ${prefix}/${id}:`, err.message);
+  }
+
+  return { gscQueries: gscQueries.slice(0, maxQueries) };
+}
+
 async function queryNewPublisherReports(prefix, limit, targetMode) {
   if (targetMode === "update") {
+    const { collected, seenIds } = await queryGscPriorityUpdateReports(
+      prefix,
+      limit,
+      true,
+    );
+    if (collected.length >= limit) {
+      return collected.slice(0, limit);
+    }
+
+    const remaining = limit - collected.length;
+    const excludeIds = Array.from(seenIds);
+    const excludeClause =
+      excludeIds.length > 0 ? `AND NOT (r.id::text = ANY($3::text[]))` : "";
+    const params =
+      excludeIds.length > 0 ? [prefix, remaining, excludeIds] : [prefix, remaining];
+
     const res = await pool.query(
       `
       WITH EligibleReports AS (
@@ -85,6 +523,7 @@ async function queryNewPublisherReports(prefix, limit, targetMode) {
           AND r.active = true
           AND r."updatedAt" < NOW() - INTERVAL '3 months'
           AND km.search_volume > 0
+          ${excludeClause}
       )
       SELECT
         r.id,
@@ -94,14 +533,15 @@ async function queryNewPublisherReports(prefix, limit, targetMode) {
         r."content_key",
         r."categoryId",
         r."keyword_data_Id",
+        'standard_volume_update'::text AS upgrade_tier,
         ${NEW_PUBLISHER_CROSS_COUNT_SQL}
       FROM EligibleReports r
       ORDER BY r.rn ASC, r.priority_rank ASC, r.word_count DESC, r.search_volume DESC, r."updatedAt" ASC
       LIMIT $2;
       `,
-      [prefix, limit],
+      params,
     );
-    return res.rows;
+    return [...collected, ...res.rows];
   }
 
   // New publish mode for partitioned publisher ("imd", "ira")
@@ -136,6 +576,13 @@ async function queryNewPublisherReports(prefix, limit, targetMode) {
         AND (km.keyword IS NULL OR km.search_volume > 0)
         AND NOT EXISTS (
           SELECT 1
+          FROM seo_report_redirect sr
+          WHERE sr.publisher_code = $1
+            AND sr.from_report_id = r.id
+            AND sr.reason = 'DUPLICATE_CONSOLIDATED'
+        )
+        AND NOT EXISTS (
+          SELECT 1
           FROM "report" r2
           WHERE (
             (r."keyword_data_Id" IS NOT NULL AND r2."keyword_data_Id" = r."keyword_data_Id")
@@ -165,7 +612,26 @@ async function queryNewPublisherReports(prefix, limit, targetMode) {
 }
 
 async function queryLegacyPublisherReports(reportTable, limit, targetMode) {
+  const publisherPrefix = reportTable.replace(/_report$/, "");
+
   if (targetMode === "update") {
+    const { collected, seenIds } = await queryGscPriorityUpdateReports(
+      publisherPrefix,
+      limit,
+      false,
+    );
+    if (collected.length >= limit) {
+      return collected.slice(0, limit);
+    }
+
+    const remaining = limit - collected.length;
+    const excludeIds = Array.from(seenIds)
+      .map((x) => parseInt(x, 10))
+      .filter((n) => !Number.isNaN(n));
+    const excludeClause =
+      excludeIds.length > 0 ? `AND NOT (r.id = ANY($2::int[]))` : "";
+    const params = excludeIds.length > 0 ? [remaining, excludeIds] : [remaining];
+
     const res = await pool.query(
       `
       WITH EligibleReports AS (
@@ -173,6 +639,7 @@ async function queryLegacyPublisherReports(reportTable, limit, targetMode) {
           r.id,
           r.active,
           r."marketKeyword",
+          r.slug,
           r."categoryId",
           r."updatedAt",
           km.search_volume,
@@ -191,18 +658,22 @@ async function queryLegacyPublisherReports(reportTable, limit, targetMode) {
         WHERE r.active = true
           AND r."updatedAt" < NOW() - INTERVAL '3 months'
           AND km.search_volume > 0
+          ${excludeClause}
       )
       SELECT
         id,
         active,
-        "marketKeyword"
+        "marketKeyword",
+        slug,
+        "categoryId",
+        'standard_volume_update'::text AS upgrade_tier
       FROM EligibleReports
       ORDER BY rn ASC, priority_rank ASC, word_count DESC, search_volume DESC, "updatedAt" ASC
       LIMIT $1;
       `,
-      [limit],
+      params,
     );
-    return res.rows;
+    return [...collected, ...res.rows];
   }
 
   // New publish mode for legacy publisher: staged index-driven queries so large tables (dim/amr/mra) stay fast
@@ -264,6 +735,14 @@ async function queryLegacyPublisherReports(reportTable, limit, targetMode) {
         FROM keyword_metrics km
         JOIN "${reportTable}" r ON r."marketKeyword" = km.keyword
         WHERE r.active = false
+          AND COALESCE(r."skipEngine", false) = false
+          AND NOT EXISTS (
+            SELECT 1
+            FROM seo_report_redirect sr
+            WHERE sr.publisher_code = '${publisherPrefix}'
+              AND sr.from_report_id = r.id
+              AND sr.reason = 'DUPLICATE_CONSOLIDATED'
+          )
           AND ${stage.filterSql}
           ${excludeClause}
         ORDER BY ${stage.driverOrderSql}
@@ -342,6 +821,7 @@ export async function findInactiveMarketKeywords(
             id, 
             active, 
             "marketKeyword", 
+            slug,
             "categoryId"
           FROM "${reportTable}"
           WHERE id = $1
@@ -766,6 +1246,12 @@ export async function updateReport(summaryLog) {
       summaryLog.noOfPages || summaryLog.noOfpages || getNoOfPages(),
     );
 
+    const upgradeMetaJson = JSON.stringify({
+      last_gsc_upgrade: new Date().toISOString(),
+      upgrade_tier: summaryLog.upgrade_tier || "standard_update",
+      gsc_query_count: Number(summaryLog.gsc_query_count || 0),
+    });
+
     let reportQuery = `
             UPDATE "${tables.report}"
             SET active = true, 
@@ -782,7 +1268,8 @@ export async function updateReport(summaryLog) {
                 method_r2key = $8, 
                 "method_updatedAt" = NOW(),
                 price = $9::jsonb,
-                "noOfPages" = COALESCE("noOfPages", $10)
+                "noOfPages" = COALESCE("noOfPages", $10),
+                rd_update_metadata = (COALESCE(rd_update_metadata, '{}'::jsonb) - 'needs_priority_refresh') || $11::jsonb
         `;
 
     const reportValues = [
@@ -796,6 +1283,7 @@ export async function updateReport(summaryLog) {
       rm_r2_key,
       JSON.stringify(priceJson),
       calculatedPages,
+      upgradeMetaJson,
     ];
 
     if (image_r2_key) {

@@ -15,7 +15,7 @@ node scripts/cron_worker.js
 ```
 
 ### Run HTTP Trigger Server
-Runs the webhooks / API trigger server (default port `3000`):
+Runs the webhooks / API trigger server (default port `4000`, `API_PORT` / `PORT` env):
 ```bash
 npm run server
 # or
@@ -92,6 +92,32 @@ node scripts/cron_worker.js dim 2 --once --model=deepseek/deepseek-chat
 
 # Fallback to native DeepSeek API (enforces off-peak UTC hours)
 node scripts/cron_worker.js dim 2 --once --provider=deepseek
+```
+
+### Automated Report Translation (`dir` Only — `ja` & `de`)
+Runs inside `scripts/cron_worker.js` (and `server.js` when `ENABLE_CRON !== "false"`) 3× per hour at **`:13`, `:27`, and `:43`** (`limit: 6` per run = 18 reports/hour, 432/day). **Restricted strictly to publisher `"dir"`**.
+
+- **Selection & Priority:** Picks the most recently published **active English** `dir_report` rows (`r.active = true` with `dir_rd."r2Key"`) missing either `ja` or `de` in `dir_report_localization` (`ORDER BY r."publishedAt" DESC NULLS LAST, r.id DESC`).
+- **Model & Quality:** Uses `deepseek/deepseek-v4.1-flash-1017` (`reasoning: { effort: "none" }`, `temperature: 0.2`) via OpenRouter to localize metadata, `faq`, structured segments/regions, optional methodology JSON, and full HTML + a scannable country-specific market analysis section (`日本市場の詳細分析` / `Detaillierte Analyse des deutschen Marktes`).
+- **URL Slugs:** Uses clean English ASCII slugs (`{englishSlug}-{id}`) for `ja` and German ASCII transliteration (`ä→ae`, `ö→oe`, `ü→ue`, `ß→ss`) for `de`.
+- **Quality Gates:** Retries automatically on untranslated `marketKeyword`, missing kana, Simplified Chinese character leakage in `ja`, `segments_json`/`regionData_json`/`faq` schema mismatches, or truncated HTML.
+
+```bash
+# Direct translation CLI (scripts/translate_reports.js)
+npm run translate -- 6
+node scripts/translate_reports.js 6 --dry-run
+node scripts/translate_reports.js --ids=447618
+node scripts/translate_reports.js --ids=447618 --locale=ja
+
+# Via cron worker CLI (FIFO queue, restricted to dir)
+node scripts/cron_worker.js --translate --dry-run
+node scripts/cron_worker.js dir 6 --translate
+
+# Via HTTP API (server.js)
+curl -X POST http://localhost:4000/api/translate \
+  -H "Authorization: Bearer your_api_secret_here" \
+  -H "Content-Type: application/json" \
+  -d '{"prefix":"dir","limit":6}'
 ```
 
 ---
@@ -289,6 +315,11 @@ Total scheduled throughput: **88 reports/hour** (**2,112 slots/day** = 1,056 acr
 | **`imd`** | New (`report`) | `:55` | 4 | 48 *(auto-fallback if 0)* | 48 | 96 |
 | **`ira`** | New (`report`) | `:55` | 2 | 24 *(auto-fallback if 0)* | 24 | 48 |
 
+#### Translation Schedule (`dir` Only)
+| Prefix | Target Locales | Designated Minutes | Limit / Run | Max Reports / Hour | Max Reports / Day |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **`dir`** | `ja`, `de` | `:13`, `:27`, `:43` | 6 | 18 | 432 *(864 localized pages)* |
+
 *Note: Pending optional DB optimization — adding partial indexes `ON "<prefix>_report" ("updatedAt" ASC) WHERE active = true` on legacy tables will further speed up `"update"` mode queries.*
 
 ---
@@ -302,6 +333,7 @@ DATABASE_URL=postgresql://user:password@host:5432/postgres
 
 AI_PROVIDER=openrouter
 OPENROUTER_MODEL=deepseek/deepseek-v4.1-flash-1017
+TRANSLATE_OPENROUTER_MODEL=deepseek/deepseek-v4.1-flash-1017
 OPENROUTER_API_KEY=your_openrouter_api_key_here
 
 # DataForSEO (Keyword Search Volume Pipeline)

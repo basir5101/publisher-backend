@@ -311,8 +311,10 @@ import { updateR2Asset, updateR2Content, updateR2Rd } from "./r2_helper.js";
 import { publishFromGSC } from "./publish_from_gsc.js";
 import {
   buildMarketSizeInMillions,
+  fetchGscUpgradeContext,
   findInactiveMarketKeywords,
   getUnitValue,
+  linkSimilarReports,
   updateReport,
 } from "./report_queries.js";
 
@@ -444,6 +446,36 @@ export async function publishNewReport(
       console.log(
         `❌ No inactive market keywords found for prefix "${prefix}"${id ? ` with ID ${id}` : ""}.`,
       );
+      return;
+    }
+
+    if (opts.dryRun) {
+      console.log(
+        `\n🧪 [DRY RUN] Selected ${reports.length} report(s) for [${prefix}] (mode=${mode}):`,
+      );
+      for (let i = 0; i < reports.length; i++) {
+        const r = reports[i];
+        const gscCtx =
+          r.active || mode === "update"
+            ? await fetchGscUpgradeContext({
+                prefix,
+                id: r.id,
+                slug: r.slug,
+                linkSourceReportId: r.link_source_report_id,
+                discoveryKeyword: r.discovery_keyword,
+              })
+            : { gscQueries: [] };
+        const topQ = gscCtx.gscQueries
+          .slice(0, 4)
+          .map((q) => `"${q.keyword}"(${q.impressions ?? "-"}imp@${q.position ?? "-"})`)
+          .join(", ");
+        console.log(
+          `   ${i + 1}. ID ${r.id} | "${r.marketKeyword}" | tier=${r.upgrade_tier || (r.active ? "update" : "new")} | gscImp=${r.gsc_impressions ?? "-"} pos=${r.gsc_best_position ?? "-"}${r.link_source_report_id ? ` | linkSourceID=${r.link_source_report_id}` : ""}`,
+        );
+        if (topQ) {
+          console.log(`      Queries to inject (${gscCtx.gscQueries.length}): ${topQ}`);
+        }
+      }
       return;
     }
 
@@ -664,7 +696,24 @@ export async function publishNewReport(
             }
           }
 
-          // 3. AI Generation
+          // 3. Load GSC search demand context on updates & generate AI output
+          const gscCtx =
+            active || mode === "update"
+              ? await fetchGscUpgradeContext({
+                  prefix,
+                  id,
+                  slug,
+                  linkSourceReportId: report.link_source_report_id,
+                  discoveryKeyword: report.discovery_keyword,
+                })
+              : { gscQueries: [] };
+
+          if (gscCtx.gscQueries.length > 0 || report.upgrade_tier) {
+            console.log(
+              `   [${keyword}] 📈 Upgrade tier: ${report.upgrade_tier || "update"} | GSC queries injected: ${gscCtx.gscQueries.length}${report.link_source_report_id ? ` | Cross-link source ID: ${report.link_source_report_id}` : ""}`,
+            );
+          }
+
           const {
             prompt: selectedPrompt,
             promptName,
@@ -676,6 +725,7 @@ export async function publishNewReport(
             primaryEvidenceContent,
             customSegments,
             activeOtherPublishersCount: already_published_count,
+            gscQueries: gscCtx.gscQueries,
           });
 
           if (isNewPublisher(prefix)) {
@@ -880,9 +930,19 @@ export async function publishNewReport(
                 price: DEFAULT_REPORT_PRICE,
                 noOfPages: parseInt(getNoOfPages(), 10),
                 regional_market_share: regional_market_share,
+                upgrade_tier: report.upgrade_tier || (gscCtx.gscQueries.length > 0 ? "gsc_enriched_update" : "standard_update"),
+                gsc_query_count: gscCtx.gscQueries.length,
               };
 
               await updateReport(summaryLog);
+              if (report.link_source_report_id) {
+                await linkSimilarReports({
+                  publisherCode: prefix,
+                  newReportId: id,
+                  sourceReportId: report.link_source_report_id,
+                  maxLinks: 10,
+                });
+              }
             } else {
               const rdKey = `rd/${prefix}/en/${id}.html`;
               const rmKey = `methodology/${prefix}/en/${id}.json`;
@@ -944,9 +1004,19 @@ export async function publishNewReport(
                   insights.regional_market_share ||
                   insights.data?.regional_market_share ||
                   null,
+                upgrade_tier: report.upgrade_tier || (gscCtx.gscQueries.length > 0 ? "gsc_enriched_update" : "standard_update"),
+                gsc_query_count: gscCtx.gscQueries.length,
               };
 
               await updateReport(summaryLog);
+              if (report.link_source_report_id) {
+                await linkSimilarReports({
+                  publisherCode: prefix,
+                  newReportId: id,
+                  sourceReportId: report.link_source_report_id,
+                  maxLinks: 10,
+                });
+              }
             }
 
             if (usage) {
@@ -987,11 +1057,12 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
 
   const targetPrefix = positional[0] || "dim";
   const targetLimit = parseInt(positional[1], 10) || 1;
-  const targetId = positional[2]
-    ? parseInt(positional[2], 10) || positional[2]
-    : null;
+  const targetId =
+    positional[2] && positional[2].toLowerCase() !== "null"
+      ? parseInt(positional[2], 10) || positional[2]
+      : null;
   let targetSegments = null;
-  if (positional[3]) {
+  if (positional[3] && positional[3].toLowerCase() !== "null") {
     try {
       targetSegments = JSON.parse(positional[3]);
     } catch (e) {

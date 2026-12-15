@@ -5,6 +5,11 @@ import { fileURLToPath } from "url";
 import { runSnapshots } from "./gap_finder.js";
 import { publishNewReport } from "./publish_new_report.js";
 import { syncAllPublishersFromGSC } from "./sync_gsc_keywords.js";
+import {
+  ALLOWED_TRANSLATE_PUBLISHERS,
+  DEFAULT_TRANSLATE_MODEL,
+  translateReports,
+} from "./translate_reports.js";
 
 dotenv.config();
 
@@ -111,10 +116,20 @@ export const PUBLISHER_SCHEDULES = [
   { prefix: "miq", minute: 30, limit: 6 },
   { prefix: "pmr", minute: 35, limit: 8 },
   { prefix: "mpu", minute: 40, limit: 6 },
-  { prefix: "idi", minute: 45, limit: 6 },
-  { prefix: "rih", minute: 50, limit: 6 },
-  { prefix: "imd", minute: 55, limit: 4 },
+  { prefix: "idi", minute: 45, limit: 4 },
+  { prefix: "rih", minute: 50, limit: 4 },
+  { prefix: "imd", minute: 55, limit: 3 },
   { prefix: "ira", minute: 55, limit: 2 },
+];
+
+// =============================================================================
+// 🌐 LOCALIZATION (TRANSLATION) SCHEDULE CONFIGURATION
+// Runs every hour: dir (6 at :13), sdi (2 at :28), miq (2 at :43).
+// =============================================================================
+export const TRANSLATION_SCHEDULES = [
+  { prefix: "dir", minute: 13, limit: 6 },
+  { prefix: "sdi", minute: 28, limit: 2 },
+  { prefix: "miq", minute: 43, limit: 2 },
 ];
 
 /**
@@ -142,11 +157,25 @@ let tickTimer = null;
  * Enqueue a job. Returns a Promise that resolves when this specific job completes.
  */
 export function enqueueJob(prefix, limit, options = {}) {
+  const jobType = options.jobType || "publish";
   const activeProvider = (options.provider || DEFAULT_PROVIDER).toLowerCase();
+
+  if (
+    jobType === "translate" &&
+    !ALLOWED_TRANSLATE_PUBLISHERS.has(String(prefix || "").toLowerCase())
+  ) {
+    throw new Error(
+      `Translation is restricted to publishers [${[...ALLOWED_TRANSLATE_PUBLISHERS].join(", ")}] (received "${prefix}").`,
+    );
+  }
 
   // Peak-hour restrictions only apply to native DeepSeek API (api.deepseek.com).
   // OpenRouter operates 24/7 with flat pricing and no off-peak restrictions.
-  if (activeProvider === "deepseek" && !isDeepSeekOffPeak()) {
+  if (
+    jobType !== "translate" &&
+    activeProvider === "deepseek" &&
+    !isDeepSeekOffPeak()
+  ) {
     const now = new Date();
     console.log(
       `💤 [${now.toISOString()}] PEAK HOURS (Native DeepSeek) — Skipping [${prefix}]. DeepSeek charges full rate now. Will resume in off-peak window.`,
@@ -155,11 +184,13 @@ export function enqueueJob(prefix, limit, options = {}) {
   }
 
   return new Promise((resolve, reject) => {
-    // Prevent duplicate queue entries for the same prefix
-    const existingJob = jobQueue.find((j) => j.prefix === prefix);
+    // Prevent duplicate queue entries for the same jobType + prefix
+    const existingJob = jobQueue.find(
+      (j) => j.jobType === jobType && j.prefix === prefix,
+    );
     if (existingJob) {
       console.log(
-        `ℹ️ [${new Date().toISOString()}] Publisher [${prefix}] is already in queue. Updating limit if higher.`,
+        `ℹ️ [${new Date().toISOString()}] Publisher [${prefix}] (${jobType}) is already in queue. Updating limit if higher.`,
       );
       if (limit > existingJob.limit) existingJob.limit = limit;
       if (options && Object.keys(options).length > 0) {
@@ -174,6 +205,7 @@ export function enqueueJob(prefix, limit, options = {}) {
     }
 
     jobQueue.push({
+      jobType,
       prefix,
       limit,
       options,
@@ -183,14 +215,14 @@ export function enqueueJob(prefix, limit, options = {}) {
     });
 
     console.log(
-      `📥 [${new Date().toISOString()}] Enqueued job: [${prefix}] (limit: ${limit}) [${activeProvider}] | Queue depth: ${jobQueue.length}`,
+      `📥 [${new Date().toISOString()}] Enqueued ${jobType} job: [${prefix}] (limit: ${limit}) [${jobType === "translate" ? "openrouter-translate" : activeProvider}] | Queue depth: ${jobQueue.length}`,
     );
     processQueue();
   });
 }
 
 /**
- * Queue processor: processes queued publishing jobs one-by-one in FIFO order.
+ * Queue processor: processes queued publishing & translation jobs one-by-one in FIFO order.
  */
 async function processQueue() {
   if (isProcessingQueue) {
@@ -202,12 +234,17 @@ async function processQueue() {
   try {
     while (jobQueue.length > 0) {
       const nextJob = jobQueue[0];
+      const nextJobType = nextJob.jobType || "publish";
       const nextProvider = (
         nextJob.options?.provider || DEFAULT_PROVIDER
       ).toLowerCase();
 
-      // Peak-hour check only affects native DeepSeek
-      if (nextProvider === "deepseek" && !isDeepSeekOffPeak()) {
+      // Peak-hour check only affects native DeepSeek publishing jobs
+      if (
+        nextJobType !== "translate" &&
+        nextProvider === "deepseek" &&
+        !isDeepSeekOffPeak()
+      ) {
         const now = new Date();
         console.log(
           `💤 [${now.toISOString()}] PEAK HOURS reached during queue processing (Native DeepSeek). Halting ${jobQueue.length} pending job(s) until off-peak.`,
@@ -221,6 +258,7 @@ async function processQueue() {
 
       const currentJob = jobQueue.shift();
       const {
+        jobType = "publish",
         prefix,
         limit,
         options: jobOptions = {},
@@ -241,9 +279,15 @@ async function processQueue() {
       const activeMode = jobOptions.mode || getHourlyRunMode();
 
       console.log(`\n======================================================`);
-      console.log(
-        `🚀 [${new Date().toISOString()}] Executing Job: Prefix [${prefix}], Limit [${limit}], Mode [${activeMode.toUpperCase()}] — AI: ${activeProvider} (${activeModel})`,
-      );
+      if (jobType === "translate") {
+        console.log(
+          `🌐 [${new Date().toISOString()}] Executing Translation Job: Prefix [${prefix}], Limit [${limit}] — AI: openrouter (${jobOptions.translateModel || DEFAULT_TRANSLATE_MODEL})`,
+        );
+      } else {
+        console.log(
+          `🚀 [${new Date().toISOString()}] Executing Job: Prefix [${prefix}], Limit [${limit}], Mode [${activeMode.toUpperCase()}] — AI: ${activeProvider} (${activeModel})`,
+        );
+      }
       if (parseFloat(waitTimeSec) > 5) {
         console.log(
           `   (Waited ${waitTimeSec}s in queue behind prior job | Remaining in queue: ${jobQueue.length})`,
@@ -252,19 +296,35 @@ async function processQueue() {
       console.log(`======================================================`);
 
       try {
-        // Global watchdog: max 15 minutes per publishing batch to prevent infinite queue hang
+        // Global watchdog: max 15 minutes per batch to prevent infinite queue hang
         const JOB_TIMEOUT_MS = 15 * 60 * 1000;
-        await Promise.race([
-          publishNewReport(prefix, limit, null, null, {
-            provider: activeProvider,
-            model: activeModel,
-            mode: activeMode,
-          }),
+        const jobPromise =
+          jobType === "translate"
+            ? translateReports({
+                prefix,
+                limit,
+                ...(jobOptions.ids ? { ids: jobOptions.ids } : {}),
+                ...(jobOptions.locales ? { locales: jobOptions.locales } : {}),
+                ...(jobOptions.translateModel
+                  ? { model: jobOptions.translateModel }
+                  : {}),
+                ...(jobOptions.dryRun ? { dryRun: true } : {}),
+              })
+            : publishNewReport(prefix, limit, null, null, {
+                provider: activeProvider,
+                model: activeModel,
+                mode: activeMode,
+              });
+
+        const result = await Promise.race([
+          jobPromise,
           new Promise((_, reject) =>
             setTimeout(
               () =>
                 reject(
-                  new Error(`Timeout: Job for [${prefix}] exceeded 15 minutes`),
+                  new Error(
+                    `Timeout: ${jobType} job for [${prefix}] exceeded 15 minutes`,
+                  ),
                 ),
               JOB_TIMEOUT_MS,
             ),
@@ -272,13 +332,13 @@ async function processQueue() {
         ]);
         const durationSec = ((Date.now() - startTime) / 1000).toFixed(1);
         console.log(
-          `✅ [${new Date().toISOString()}] Job completed for [${prefix}] in ${durationSec}s`,
+          `✅ [${new Date().toISOString()}] ${jobType === "translate" ? "Translation job" : "Job"} completed for [${prefix}] in ${durationSec}s`,
         );
-        resolve({ success: true, durationSec });
+        resolve({ success: true, durationSec, result });
       } catch (err) {
         const durationSec = ((Date.now() - startTime) / 1000).toFixed(1);
         console.error(
-          `❌ [${new Date().toISOString()}] Job failed for [${prefix}] after ${durationSec}s:`,
+          `❌ [${new Date().toISOString()}] ${jobType === "translate" ? "Translation job" : "Job"} failed for [${prefix}] after ${durationSec}s:`,
           err.message || err,
         );
         resolve({ success: false, error: err.message, durationSec });
@@ -301,7 +361,18 @@ async function processQueue() {
 }
 
 export async function executePublishingJob(prefix, limit, options = {}) {
-  return enqueueJob(prefix, limit, options);
+  return enqueueJob(prefix, limit, { ...options, jobType: "publish" });
+}
+
+export async function executeTranslationJob(
+  prefix = "dir",
+  limit = 6,
+  options = {},
+) {
+  return enqueueJob(String(prefix || "dir").toLowerCase(), limit, {
+    ...options,
+    jobType: "translate",
+  });
 }
 
 // Mode 1: Run all scheduled publishers sequentially in one pass
@@ -492,6 +563,9 @@ export function startMinuteDispatcher(options = {}) {
   console.log(
     `🔎 Weekly GSC keyword harvester scheduled for UTC day ${GSC_SYNC_CRON_DAY_UTC} at ${String(GSC_SYNC_CRON_HOUR_UTC).padStart(2, "0")}:00 UTC (lookback: ${GSC_SYNC_LOOKBACK_DAYS}d, cap: ${GSC_SYNC_MAX_KEYWORDS}/publisher).\n`,
   );
+  console.log(
+    `🌐 Hourly translation scheduled for [dir] only at ${TRANSLATION_SCHEDULES.map((s) => `:${String(s.minute).padStart(2, "0")}`).join(", ")} (limit: ${TRANSLATION_SCHEDULES[0]?.limit || 6}, locales: ja, de).\n`,
+  );
 
   // Check every 30 seconds to accurately catch minute transitions
   tickTimer = setInterval(async () => {
@@ -567,20 +641,46 @@ export function startMinuteDispatcher(options = {}) {
       const matchingSchedules = PUBLISHER_SCHEDULES.filter(
         (s) => s.minute === currentMinute,
       );
-      if (matchingSchedules.length > 0) {
+      const matchingTranslationSchedules = TRANSLATION_SCHEDULES.filter(
+        (s) => s.minute === currentMinute,
+      );
+
+      if (
+        matchingSchedules.length > 0 ||
+        matchingTranslationSchedules.length > 0
+      ) {
         lastTriggeredMinute = currentMinute;
-        const hourlyMode = options.mode || getHourlyRunMode(now);
-        for (const matchingSchedule of matchingSchedules) {
+
+        if (matchingSchedules.length > 0) {
+          const hourlyMode = options.mode || getHourlyRunMode(now);
+          for (const matchingSchedule of matchingSchedules) {
+            console.log(
+              `\n🔔 Hourly Schedule Trigger at :${String(currentMinute).padStart(2, "0")}: Publisher [${matchingSchedule.prefix}] (limit: ${matchingSchedule.limit}) [mode: ${hourlyMode.toUpperCase()}] [${activeProvider}]`,
+            );
+            executePublishingJob(
+              matchingSchedule.prefix,
+              matchingSchedule.limit,
+              { ...options, mode: hourlyMode },
+            ).catch((err) => {
+              console.error(
+                `❌ Background error for [${matchingSchedule.prefix}]:`,
+                err.message || err,
+              );
+            });
+          }
+        }
+
+        for (const transSchedule of matchingTranslationSchedules) {
           console.log(
-            `\n🔔 Hourly Schedule Trigger at :${String(currentMinute).padStart(2, "0")}: Publisher [${matchingSchedule.prefix}] (limit: ${matchingSchedule.limit}) [mode: ${hourlyMode.toUpperCase()}] [${activeProvider}]`,
+            `\n🌐 Hourly Translation Trigger at :${String(currentMinute).padStart(2, "0")}: Publisher [${transSchedule.prefix}] (limit: ${transSchedule.limit}) [ja, de]`,
           );
-          executePublishingJob(
-            matchingSchedule.prefix,
-            matchingSchedule.limit,
-            { ...options, mode: hourlyMode },
+          executeTranslationJob(
+            transSchedule.prefix,
+            transSchedule.limit,
+            options,
           ).catch((err) => {
             console.error(
-              `❌ Background error for [${matchingSchedule.prefix}]:`,
+              `❌ Background translation error for [${transSchedule.prefix}]:`,
               err.message || err,
             );
           });
@@ -666,14 +766,52 @@ if (isInvokedDirectly) {
     flags.includes("--sync-gsc") ||
     args.includes("--sync-gsc") ||
     nonFlagArgs[0] === "sync-gsc";
+  const isTranslate =
+    flags.includes("--translate") || nonFlagArgs[0] === "translate";
   const overrideLimitArg = flags.find((a) => a.startsWith("--limit="));
+  const idsFlag = flags.find((a) => a.startsWith("--ids="))?.split("=")[1];
+  const localeFlag = flags
+    .find((a) => a.startsWith("--locale="))
+    ?.split("=")[1];
   const providerFlag = flags
     .find((a) => a.startsWith("--provider="))
     ?.split("=")[1];
   const modelFlag = flags.find((a) => a.startsWith("--model="))?.split("=")[1];
   const modeFlag = flags.find((a) => a.startsWith("--mode="))?.split("=")[1];
 
-  if (isSyncGsc) {
+  if (isTranslate) {
+    (async () => {
+      const positionalNonCmd = nonFlagArgs.filter((a) => a !== "translate");
+      const targetPrefix = (positionalNonCmd[0] || "dir").trim().toLowerCase();
+      const targetLimit =
+        parseInt(
+          overrideLimitArg?.split("=")[1] || positionalNonCmd[1] || "6",
+          10,
+        ) || 6;
+      const targetIds = idsFlag
+        ? idsFlag
+            .split(",")
+            .map((s) => parseInt(s.trim(), 10))
+            .filter((n) => !isNaN(n) && n > 0)
+        : [];
+      console.log(`\n======================================================`);
+      console.log(
+        `🌐 Manual Translation Job Triggered [${targetPrefix}] (limit: ${targetLimit}${flags.includes("--dry-run") ? ", dry-run" : ""})`,
+      );
+      console.log(`======================================================\n`);
+      const res = await executeTranslationJob(targetPrefix, targetLimit, {
+        ...(targetIds.length > 0 ? { ids: targetIds } : {}),
+        ...(localeFlag ? { locales: [localeFlag] } : {}),
+        ...(modelFlag ? { translateModel: modelFlag } : {}),
+        ...(flags.includes("--dry-run") ? { dryRun: true } : {}),
+      });
+      const failedCount = res?.result?.failed || 0;
+      process.exit(res?.success === false || failedCount > 0 ? 1 : 0);
+    })().catch((err) => {
+      console.error("❌ Translation failed:", err.message || err);
+      process.exit(1);
+    });
+  } else if (isSyncGsc) {
     (async () => {
       console.log(`\n======================================================`);
       console.log(`🔎 Manual GSC Keyword Sync Triggered`);
@@ -777,6 +915,13 @@ if (isInvokedDirectly) {
         const minStr = String(item.minute).padStart(2, "0");
         console.log(
           `     - [${item.prefix}]: Every hour at :${minStr} (Query Limit: ${item.limit})`,
+        );
+      }
+      console.log(`   Translation Schedules:`);
+      for (const item of TRANSLATION_SCHEDULES) {
+        const minStr = String(item.minute).padStart(2, "0");
+        console.log(
+          `     - [${item.prefix}]: Every hour at :${minStr} (Limit: ${item.limit}, Locales: ja, de)`,
         );
       }
     }
