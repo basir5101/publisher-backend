@@ -51,13 +51,38 @@ const normalizeMarketSize = (rawSize) => {
   return rawSize;
 };
 
-const sanitizeRdContent = (content) => {
+const stripAiMetaNotes = (content) => {
+  if (!content || typeof content !== "string") return "";
+  return content
+    .replace(
+      /^[ \t]*(?:[*_>`-]+\s*)*(?:Editorial\s+)?Note:\s*[^\n]*(?:JSON|response\s*body|methodology\s+section|not\s+part\s+of\s+the\s+JSON|prompt\s+instructions|schema)[^\n]*(?:[*_]+\s*)*$/gim,
+      "",
+    )
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+};
+
+export const sanitizeRdContent = (content) => {
   if (!content || typeof content !== "string") return "";
 
-  // 0. Remove any FAQ section if accidentally appended to rd_content (since FAQ has its own dedicated field)
+  // 0a. Remove any FAQ, Methodology, or Sources/References ## sections accidentally placed in rd_content
+  // (FAQ and Methodology/Sources have their own dedicated fields)
   let text = content.replace(
-    /##\s*(?:Frequently Asked Questions|FAQ|Common Questions)[\s\S]*$/i,
-    "",
+    /(?:^|\n)##\s*(?:Frequently Asked Questions|FAQ|Common Questions|(?:Research\s+)?Methodology(?:\s*&\s*Research\s+Rigor)?|Sources(?:\s+Referenced)?|References|Bibliography|Data\s+Sources|Data\s+Triangulation(?:\s*&\s*Validation\s+Matrix)?)\b[\s\S]*?(?=\n##\s+|$)/gi,
+    "\n",
+  );
+
+  // 0b. Remove orphan ### Methodology/Sources subsections if emitted without a parent ## heading
+  text = text.replace(
+    /(?:^|\n)###\s*(?:Primary Research(?:\s*&\s*Industry\s+Fieldwork)?|Secondary (?:Research|Benchmarking)(?:\s*&\s*[^\n]*)?|Demand Modeling(?:\s*&\s*[^\n]*)?|Data (?:Accuracy|Triangulation)(?:\s*&\s*[^\n]*)?|Sources\s+Referenced)\b[\s\S]*?(?=\n##\s+|\n###\s+(?!Primary Research|Secondary |Demand Modeling|Data (?:Accuracy|Triangulation)|Sources\s+Referenced)|$)/gi,
+    "\n",
+  );
+
+  // 0c. Remove AI meta-commentary / prompt-leakage notes & placeholder stub sections
+  text = stripAiMetaNotes(text);
+  text = text.replace(
+    /(?:^|\n)##\s+[^\n]+\n+\s*(?:\(Placeholder[^\n]*\)|\[Placeholder[^\n]*\]|Placeholder[^\n]*)\s*(?=\n##\s+|$)/gi,
+    "\n",
   );
 
   // 1. Remove entire ASCII box diagrams (e.g. +-------+ ... +-------+)
@@ -341,6 +366,48 @@ const EXCLUDED_DOMAINS = [
   "covestro.com",
 ];
 
+const BLOCKED_TITLE_PATTERNS = [
+  "just a moment",
+  "attention required",
+  "cloudflare",
+  "access denied",
+  "403 forbidden",
+  "robot or human",
+  "verify you are human",
+  "are you a robot",
+  "pardon our interruption",
+];
+
+let zyteAvailable =
+  Boolean(process.env.ZYTE_API_KEY) && process.env.DISABLE_ZYTE !== "true";
+
+async function fetchPageWithChromium(page, url, timeoutMs = 30000) {
+  if (!url || url.toLowerCase().split("?")[0].endsWith(".pdf")) {
+    throw new Error("Skipped PDF URL");
+  }
+  const response = await page.goto(url, {
+    waitUntil: "load",
+    timeout: timeoutMs,
+  });
+  const status = response?.status() ?? 0;
+  if (status !== 200) {
+    throw new Error(`HTTP ${status}`);
+  }
+  await page.waitForTimeout(2000);
+  const title = (await page.title()).trim();
+  const titleLower = title.toLowerCase();
+  if (BLOCKED_TITLE_PATTERNS.some((p) => titleLower.includes(p))) {
+    throw new Error(`Bot/block page detected ("${title}")`);
+  }
+  const html = await page.content();
+  const seoData = extractSEOData(html);
+  const parsed = JSON.parse(seoData);
+  if (!parsed.text || parsed.text.length < 250) {
+    throw new Error(`Insufficient page content (${parsed.text?.length || 0} chars)`);
+  }
+  return seoData;
+}
+
 const extractSEOData = (html) => {
   const $ = cheerio.load(html);
   const title = $("title").text().trim();
@@ -527,8 +594,8 @@ export async function publishNewReport(
         }
 
         try {
-          // 1. Search Serper API
-          let competitorUrls = [];
+          // 1. Search Serper API (first page only — 1 credit, keep all valid candidates)
+          let competitorCandidates = [];
           try {
             const serperData = {
               q: `${keyword} size & cagr`,
@@ -548,22 +615,23 @@ export async function publishNewReport(
               timeout: 30000,
             });
             const items = serperResponse.data?.organic || [];
-            const validCompetitors = items.filter(
+            competitorCandidates = items.filter(
               (item) =>
                 item.link &&
+                !item.link.toLowerCase().split("?")[0].endsWith(".pdf") &&
                 !EXCLUDED_DOMAINS.some((domain) =>
                   item.link.toLowerCase().includes(domain.toLowerCase()),
                 ),
             );
-            competitorUrls = validCompetitors
-              .slice(0, 5)
-              .map((item) => item.link);
-            console.log("competitorUrls", competitorUrls);
+            console.log(
+              `competitorCandidates (${competitorCandidates.length}):`,
+              competitorCandidates.map((c) => c.link),
+            );
           } catch (e) {
             console.error(`[${keyword}] ❌ Serper error:`, e.message);
           }
 
-          if (competitorUrls.length === 0) {
+          if (competitorCandidates.length === 0) {
             console.error(
               `[${keyword}] ❌ No competitor URLs found. Skipping.`,
             );
@@ -637,62 +705,77 @@ export async function publishNewReport(
             for (let i = 0; i < primarySourceUrls.length; i++) {
               const pUrl = primarySourceUrls[i];
               try {
-                await jobPage.goto(pUrl, { waitUntil: "load", timeout: 20000 });
-                await jobPage.waitForTimeout(2000);
-                let pHtml = await jobPage.content();
-                const seoData = extractSEOData(pHtml);
+                const seoData = await fetchPageWithChromium(jobPage, pUrl, 20000);
                 primaryEvidenceContent += `\n--- Primary Source ${i + 1} (${pUrl}) ---\n${seoData}\n`;
               } catch (e) {
-                // silently skip failed primary source
+                // silently skip failed or non-200 primary source
               }
             }
           }
 
-          // 2. Scrape Competitors
+          // 2. Scrape Competitors (take up to 5 HTTP 200 pages from page-1 candidates via Chromium)
+          const TARGET_COMPETITOR_DOCS = 5;
           let allCompetitorContent = "";
-          for (let i = 0; i < competitorUrls.length; i++) {
-            const compUrl = competitorUrls[i];
-            let compHtml = "";
+          let collectedCount = 0;
+          const failedCandidates = [];
+
+          for (let i = 0; i < competitorCandidates.length; i++) {
+            if (collectedCount >= TARGET_COMPETITOR_DOCS) break;
+            const candidate = competitorCandidates[i];
+            const compUrl = candidate.link;
 
             try {
-              await jobPage.goto(compUrl, {
-                waitUntil: "load",
-                timeout: 30000,
-              });
-              await jobPage.waitForTimeout(2000);
-              const title = await jobPage.title();
-              if (
-                title.toLowerCase().includes("just a moment") ||
-                title.toLowerCase().includes("attention required") ||
-                title.toLowerCase().includes("cloudflare")
-              ) {
-                throw new Error("Bot verification (Cloudflare) detected");
-              }
-              compHtml = await jobPage.content();
+              const seoData = await fetchPageWithChromium(jobPage, compUrl, 30000);
+              collectedCount++;
+              allCompetitorContent += `\n--- Industry Reference Data Document ${collectedCount} ---\n${seoData}\n`;
+              console.log(`   [${keyword}] ✓ [${collectedCount}/${TARGET_COMPETITOR_DOCS}] 200 OK: ${compUrl}`);
             } catch (e) {
+              console.warn(`   [${keyword}] ⏭️ Skipped (${e.message}): ${compUrl}`);
+              failedCandidates.push(candidate);
+            }
+          }
+
+          // Optional Zyte fallback only if < 5 docs from Chromium and Zyte is active
+          if (collectedCount < TARGET_COMPETITOR_DOCS && zyteAvailable && failedCandidates.length > 0) {
+            for (const candidate of failedCandidates) {
+              if (collectedCount >= TARGET_COMPETITOR_DOCS || !zyteAvailable) break;
               try {
                 const zyteResponse = await axios({
                   method: "post",
                   url: "https://api.zyte.com/v1/extract",
                   auth: { username: process.env.ZYTE_API_KEY, password: "" },
-                  data: { url: compUrl, browserHtml: true },
+                  data: { url: candidate.link, browserHtml: true },
                   headers: { "Accept-Encoding": "gzip" },
                   timeout: 60000,
                 });
                 if (zyteResponse.data?.browserHtml) {
-                  compHtml = zyteResponse.data.browserHtml;
+                  const seoData = extractSEOData(zyteResponse.data.browserHtml);
+                  collectedCount++;
+                  allCompetitorContent += `\n--- Industry Reference Data Document ${collectedCount} ---\n${seoData}\n`;
                 }
               } catch (fallbackError) {
-                console.error(
-                  `[${keyword}] ❌ Scrape failed for ${compUrl}:`,
-                  fallbackError.message,
-                );
+                const zyteStatus = fallbackError.response?.status;
+                if (zyteStatus === 402 || zyteStatus === 403 || zyteStatus === 401) {
+                  zyteAvailable = false;
+                  console.warn(`⚠️ Zyte API unavailable (HTTP ${zyteStatus}) — disabling Zyte fallback for remaining URLs.`);
+                } else {
+                  console.error(
+                    `[${keyword}] ❌ Zyte scrape failed for ${candidate.link}:`,
+                    fallbackError.message,
+                  );
+                }
               }
             }
+          }
 
-            if (compHtml) {
-              const seoData = extractSEOData(compHtml);
-              allCompetitorContent += `\n--- Industry Reference Data Document ${i + 1} ---\n${seoData}\n`;
+          // Include Serper snippets from uncollected candidates as zero-cost fallback reference data
+          if (collectedCount < TARGET_COMPETITOR_DOCS && failedCandidates.length > 0) {
+            const snippets = failedCandidates
+              .filter((c) => c.title || c.snippet)
+              .map((c, idx) => `${idx + 1}. ${c.title || ""} — ${c.snippet || ""} (${c.link})`)
+              .join("\n");
+            if (snippets) {
+              allCompetitorContent += `\n--- Additional Search Reference Snippets ---\n${snippets}\n`;
             }
           }
 
@@ -762,7 +845,7 @@ export async function publishNewReport(
             }
 
             const methodologyHtml = makeLinksNofollow(
-              converter.makeHtml(insights.methodology || ""),
+              converter.makeHtml(stripAiMetaNotes(insights.methodology || "")),
             );
             const finalMethodology = {
               methodology_content: methodologyHtml,

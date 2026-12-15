@@ -47,9 +47,10 @@ CRITICAL EDITORIAL & BRANDING RULES (STRICT COMPLIANCE MANDATORY):
    - Authoritative In-House Voice: You are writing as a senior, seasoned domain expert. Present ALL market sizes, CAGR rates, projections, supply chain insights, and competitive analyses strictly as OUR OWN proprietary, first-party primary research and expert interview findings.
    - When citing secondary benchmarks or trade statistics, ONLY cite official multilateral/governmental institutions (e.g., UN Comtrade, World Bank, WTO, OECD, US ITC, Eurostat) or recognized non-profit technical standards / industry trade associations. NEVER cite commercial market research firms.
 
-2. ABSOLUTELY NO FAQ IN "rd_content":
-   - DO NOT include any FAQ, "## Frequently Asked Questions", "## FAQ", or Q&A section anywhere inside "rd_content".
-   - The FAQ content is rendered separately on our website via the dedicated "faq" JSON field. "rd_content" must strictly contain market analysis sections (e.g., Executive Overview, Drivers & Restraints, Value Chain, Trade & Supply Dynamics, Segmentation, Regional Outlook, Competitive Strategies).
+2. ABSOLUTELY NO FAQ, METHODOLOGY, SOURCES, OR META-NOTES IN "rd_content":
+   - DO NOT include any FAQ, "## Frequently Asked Questions", "## FAQ", Q&A, "## Research Methodology", "## Methodology", "## Sources", "### Sources Referenced", or "## References" section anywhere inside "rd_content".
+   - Both FAQ and Methodology/Sources are rendered separately via the dedicated "faq" and "methodology" JSON fields. "rd_content" must strictly contain market analysis sections (e.g., Executive Overview, Drivers & Restraints, Value Chain, Trade & Supply Dynamics, Segmentation, Regional Outlook, Competitive Strategies).
+   - NEVER output editorial disclaimers, placeholder text (e.g. "(Placeholder...)"), or meta-notes mentioning JSON, schema, or prompt instructions anywhere in any field.
 
 Important Data Extraction Rules:
 - "cagr": Provide a single, fixed percentage (e.g., "7.9").
@@ -159,8 +160,8 @@ CRITICAL EDITORIAL & BRANDING RULES (STRICT COMPLIANCE MANDATORY):
    - Strictly forbidden names & websites: Grand View Research, Fortune Business Insights, MarketsandMarkets, Allied Market Research, Mordor Intelligence, Technavio, IMARC Group, Precedence Research, Straits Research, Emergen Research, Expert Market Research, DataM Intelligence, Polaris Market Research, Vantage Market Research, or any competitor report URLs/domains.
    - Authoritative In-House Voice: Present ALL figures strictly as our own proprietary primary research and deal-flow intelligence. Citing public benchmarks is restricted to official institutions (UN Comtrade, World Bank, WTO, OECD, US ITC, Eurostat, SEC/regulatory filings).
 
-2. ABSOLUTELY NO FAQ IN "rd_content":
-   - "rd_content" must strictly contain strategic market analysis sections. FAQs belong solely in the "faq" JSON field.
+2. ABSOLUTELY NO FAQ, METHODOLOGY, OR SOURCES IN "rd_content":
+   - "rd_content" must strictly contain strategic market analysis sections. FAQs belong solely in the "faq" JSON field, and Methodology/Sources belong solely in the "methodology" JSON field. Never add meta-notes about JSON anywhere.
 
 3. EDITORIAL VOICE & SECTION ARCHITECTURE:
    - Voice: Institutional investor, C-suite corporate strategist, and M&A thesis advisor.
@@ -264,8 +265,8 @@ CRITICAL EDITORIAL & BRANDING RULES (STRICT COMPLIANCE MANDATORY):
    - Strictly forbidden names & websites: Grand View Research, Fortune Business Insights, MarketsandMarkets, Allied Market Research, Mordor Intelligence, Technavio, IMARC Group, Precedence Research, Straits Research, Emergen Research, Expert Market Research, DataM Intelligence, Polaris Market Research, Vantage Market Research, or any competitor report URLs/domains.
    - Authoritative In-House Voice: All insights, engineering benchmarks, and yield estimates must be positioned as our own direct field audits and technical engineering panels.
 
-2. ABSOLUTELY NO FAQ IN "rd_content":
-   - "rd_content" must strictly contain technical and industrial market analysis. FAQs belong solely in the "faq" JSON field.
+2. ABSOLUTELY NO FAQ, METHODOLOGY, OR SOURCES IN "rd_content":
+   - "rd_content" must strictly contain technical and industrial market analysis. FAQs belong solely in the "faq" JSON field, and Methodology/Sources belong solely in the "methodology" JSON field. Never add meta-notes about JSON anywhere.
 
 3. EDITORIAL VOICE & SECTION ARCHITECTURE:
    - Voice: Lead Engineer, Technical Operations Director, and Industrial Supply Chain Analyst.
@@ -369,8 +370,8 @@ CRITICAL EDITORIAL & BRANDING RULES (STRICT COMPLIANCE MANDATORY):
    - Strictly forbidden names & websites: Grand View Research, Fortune Business Insights, MarketsandMarkets, Allied Market Research, Mordor Intelligence, Technavio, IMARC Group, Precedence Research, Straits Research, Emergen Research, Expert Market Research, DataM Intelligence, Polaris Market Research, Vantage Market Research, or any competitor report URLs/domains.
    - Authoritative In-House Voice: All sourcing metrics, buyer surveys, and price curve projections are strictly our own proprietary intelligence.
 
-2. ABSOLUTELY NO FAQ IN "rd_content":
-   - "rd_content" must strictly contain procurement market analysis sections. FAQs belong solely in the "faq" JSON field.
+2. ABSOLUTELY NO FAQ, METHODOLOGY, OR SOURCES IN "rd_content":
+   - "rd_content" must strictly contain procurement market analysis sections. FAQs belong solely in the "faq" JSON field, and Methodology/Sources belong solely in the "methodology" JSON field. Never add meta-notes about JSON anywhere.
 
 3. EDITORIAL VOICE & SECTION ARCHITECTURE:
    - Voice: Chief Procurement Officer (CPO), Commercial Sourcing Director, and Category Management Lead.
@@ -506,6 +507,7 @@ CORE EDITORIAL RULES:
    - Conflicting-estimates tables MUST include a "Definition / scope" column.
 
 REQUIRED "rd_content" STRUCTURE:
+(STRICT: Do NOT include Research Methodology, Methodology, Sources, Sources Referenced, References, FAQ/Q&A, or any editorial meta-notes about JSON inside "rd_content". Methodology/Sources go ONLY in "methodology", and Q&As go ONLY in "faq".)
 
 ## Key Takeaways (MANDATORY)
 - OPEN WITH THE NUMBER, not a disclaimer. Attach scope qualifiers in the same sentence.
@@ -571,8 +573,8 @@ REGIONAL MARKET SHARE RULES:
 - In markdown prose and tables, display values as PERCENTAGES (e.g., "40%"). Never write "0.40%".
 - NEVER output placeholder variables, raw database keys, or code snippets (e.g., "source_c1", "share_pct") into the markdown prose or tables.
 
-METHODOLOGY & RESEARCH RIGOR RULES (MANDATORY):
-Act as a Senior Research Director generating an authoritative, tier-1 Research Methodology section (~200–350 words). Professional, rigorous analytical tone. Escape all newlines as \n.
+METHODOLOGY & RESEARCH RIGOR RULES (MANDATORY — FOR THE SEPARATE "methodology" JSON FIELD ONLY):
+Act as a Senior Research Director generating an authoritative, tier-1 Research Methodology section (~200–350 words) for the "methodology" JSON field ONLY. NEVER include this section or its sources list inside "rd_content", and NEVER output any editorial meta-notes referencing JSON or response structure. Professional, rigorous analytical tone. Escape all newlines as \n.
 Structure the methodology with clear markdown sections:
 1. ### Primary Research & Industry Fieldwork
    - Detail our 70/30 primary-to-secondary research split.
@@ -608,7 +610,7 @@ Return your response AS PURE JSON in this exact format:
     "title": "Keyword first, max 60 chars, current year",
     "meta_description": "Size + CAGR + clear benefit, 140-155 chars"
   },
-  "rd_content": "Markdown, 8-10 ## sections, begins with '## Key Takeaways', ends with '## Strategic Recommendations & Analyst Perspective', question headings from section 4 onward, 40-60 word direct answers, target 1,800-2,400 words.",
+  "rd_content": "Markdown, 8-10 ## sections, begins with '## Key Takeaways', ends with '## Strategic Recommendations & Analyst Perspective' (NO Methodology, NO Sources/References, NO FAQ, and NO JSON meta-notes), question headings from section 4 onward, 40-60 word direct answers, target 1,800-2,400 words.",
   "faq": [ { "question": "Conversational query?", "answer": "40-60 words, direct first sentence." } ],
   "methodology": "Markdown string matching the authoritative methodology rules above (~250 words) with the ### headings, the scope matrix table, and sources referenced. Escape all newlines as \\n.",
   "chart_data_companies": [
