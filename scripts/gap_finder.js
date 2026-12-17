@@ -188,17 +188,13 @@ function formatDateUTC(date) {
 }
 
 // ── Paginated GSC Data Fetch ────────────────────────────────────────────────
-async function fetchGscData(service, siteUrl, windowDays) {
-  // Account for GSC's 2-day processing lag
-  const endDate = new Date();
-  endDate.setUTCDate(endDate.getUTCDate() - 2);
-
-  const startDate = new Date(endDate);
-  startDate.setUTCDate(endDate.getUTCDate() - Math.max(1, windowDays) + 1);
-
-  const startDateStr = formatDateUTC(startDate);
-  const endDateStr = formatDateUTC(endDate);
-
+async function fetchGscDimensionRows(
+  service,
+  siteUrl,
+  startDateStr,
+  endDateStr,
+  dimensions,
+) {
   const allRows = [];
   let startRow = 0;
 
@@ -208,7 +204,7 @@ async function fetchGscData(service, siteUrl, windowDays) {
       requestBody: {
         startDate: startDateStr,
         endDate: endDateStr,
-        dimensions: ["query", "page"],
+        dimensions,
         dataState: "all",
         rowLimit: GSC_ROW_LIMIT,
         startRow,
@@ -224,11 +220,34 @@ async function fetchGscData(service, siteUrl, windowDays) {
     startRow += GSC_ROW_LIMIT;
   }
 
+  return allRows;
+}
+
+async function fetchGscData(service, siteUrl, windowDays) {
+  // Account for GSC's 2-day processing lag
+  const endDate = new Date();
+  endDate.setUTCDate(endDate.getUTCDate() - 2);
+
+  const startDate = new Date(endDate);
+  startDate.setUTCDate(endDate.getUTCDate() - Math.max(1, windowDays) + 1);
+
+  const startDateStr = formatDateUTC(startDate);
+  const endDateStr = formatDateUTC(endDate);
+
+  const [rows, pageRows] = await Promise.all([
+    fetchGscDimensionRows(service, siteUrl, startDateStr, endDateStr, [
+      "query",
+      "page",
+    ]),
+    fetchGscDimensionRows(service, siteUrl, startDateStr, endDateStr, ["page"]),
+  ]);
+
   return {
     startDateStr,
     endDateStr,
     snapshotDateStr: endDateStr,
-    rows: allRows,
+    rows,
+    pageRows,
   };
 }
 
@@ -307,6 +326,66 @@ function processGscRows(rows, options) {
   return { pages, keywords };
 }
 
+/**
+ * Aggregate authoritative page-level GSC metrics (`dimensions: ["page"]`).
+ * Google Search Console omits anonymized long-tail queries from `query+page`
+ * responses, which can hide >90% of report-page clicks unless we also pull
+ * `dimensions: ["page"]`.
+ */
+function processGscPageRows(pageRows = []) {
+  const pageMetricMap = new Map();
+
+  for (const row of pageRows) {
+    const rawPageUrl = row.keys?.[0] || "";
+    const position = Number(row.position || 0);
+    const impressions = Number(row.impressions || 0);
+    const clicks = Number(row.clicks || 0);
+
+    if (impressions <= 0 && clicks <= 0) continue;
+
+    const parsedPage = parseReportPage(rawPageUrl);
+    if (!parsedPage) continue;
+
+    const weight = Math.max(1, impressions);
+    const existing = pageMetricMap.get(parsedPage.canonicalPath);
+    if (!existing) {
+      pageMetricMap.set(parsedPage.canonicalPath, {
+        ...parsedPage,
+        impressionsSum: impressions,
+        clicksSum: clicks,
+        posWeightedSum: position * weight,
+        weightSum: weight,
+      });
+    } else {
+      existing.impressionsSum += impressions;
+      existing.clicksSum += clicks;
+      existing.posWeightedSum += position * weight;
+      existing.weightSum += weight;
+    }
+  }
+
+  return Array.from(pageMetricMap.values())
+    .map((item) => {
+      const impressions = Math.round(item.impressionsSum);
+      const clicks = Math.round(item.clicksSum);
+      const position = Math.round((item.posWeightedSum / item.weightSum) * 10) / 10;
+      const ctr =
+        impressions > 0 ? Math.round((clicks / impressions) * 1000) / 10 : 0;
+
+      return {
+        canonicalPath: item.canonicalPath,
+        cleanUrl: item.cleanUrl,
+        locale: item.locale,
+        slug: item.slug,
+        position,
+        impressions,
+        clicks,
+        ctr,
+      };
+    })
+    .sort((a, b) => b.impressions - a.impressions);
+}
+
 // ── Persist Snapshot to PostgreSQL ──────────────────────────────────────────
 async function persistSnapshotToDb({
   publisherCode,
@@ -317,6 +396,7 @@ async function persistSnapshotToDb({
   snapshotDateStr,
   trigger,
   pages,
+  pageMetrics = [],
   keywords,
 }) {
   const runInsert = await pool.query(
@@ -452,7 +532,21 @@ async function persistSnapshotToDb({
       );
     }
 
-    // 4. Aggregate & upsert seo_page_snapshot
+    // 4. Rebuild seo_page_snapshot from keyword stats, then overlay authoritative
+    //    GSC dimensions:["page"] totals so anonymized long-tail clicks/impressions
+    //    are preserved alongside keyword counts & best positions.
+    await pool.query(
+      `
+      DELETE FROM seo_page_snapshot ps
+      USING seo_tracked_page tp
+      WHERE ps.page_id = tp.id
+        AND tp.publisher_code = $1
+        AND ps.snapshot_date = $2::date
+        AND ps.window_days = $3
+      `,
+      [publisherCode, snapshotDateStr, windowDays],
+    );
+
     await pool.query(
       `
       INSERT INTO seo_page_snapshot (
@@ -492,15 +586,77 @@ async function persistSnapshotToDb({
       [runId, snapshotDateStr, windowDays, publisherCode],
     );
 
-    // 5. Mark run COMPLETED
-    const totalImpressions = keywords.reduce((sum, k) => sum + k.impressions, 0);
-    const totalClicks = keywords.reduce((sum, k) => sum + k.clicks, 0);
-    const avgPosition =
-      keywords.length > 0
-        ? Math.round(
-            (keywords.reduce((sum, k) => sum + k.position, 0) / keywords.length) * 10,
-          ) / 10
-        : 0;
+    const pageMetricsWithId = pageMetrics
+      .map((pm) => ({
+        ...pm,
+        pageId: pageIdByPath.get(pm.canonicalPath),
+      }))
+      .filter((pm) => pm.pageId != null)
+      .sort((a, b) => a.pageId - b.pageId);
+
+    for (let i = 0; i < pageMetricsWithId.length; i += UPSERT_CHUNK_SIZE) {
+      const chunk = pageMetricsWithId.slice(i, i + UPSERT_CHUNK_SIZE);
+      await pool.query(
+        `
+        INSERT INTO seo_page_snapshot (
+          page_id, snapshot_run_id, snapshot_date, window_days,
+          keyword_count, best_position, weighted_avg_position, impressions, clicks, ctr
+        )
+        SELECT pid, $1, $2::date, $3, 0, pos, pos, imp, clk, ctr_val
+        FROM UNNEST($4::int[], $5::float8[], $6::int[], $7::int[], $8::float8[]) AS t(pid, pos, imp, clk, ctr_val)
+        ON CONFLICT (page_id, snapshot_date, window_days) DO UPDATE SET
+          snapshot_run_id = EXCLUDED.snapshot_run_id,
+          weighted_avg_position = EXCLUDED.weighted_avg_position,
+          impressions = GREATEST(seo_page_snapshot.impressions, EXCLUDED.impressions),
+          clicks = GREATEST(seo_page_snapshot.clicks, EXCLUDED.clicks),
+          ctr = CASE
+            WHEN GREATEST(seo_page_snapshot.impressions, EXCLUDED.impressions) > 0
+            THEN ROUND(
+              (GREATEST(seo_page_snapshot.clicks, EXCLUDED.clicks)::numeric /
+               GREATEST(seo_page_snapshot.impressions, EXCLUDED.impressions) * 100),
+              1
+            )::float8
+            ELSE 0
+          END
+        `,
+        [
+          runId,
+          snapshotDateStr,
+          windowDays,
+          chunk.map((p) => p.pageId),
+          chunk.map((p) => p.position),
+          chunk.map((p) => p.impressions),
+          chunk.map((p) => p.clicks),
+          chunk.map((p) => p.ctr),
+        ],
+      );
+    }
+
+    // 5. Mark run COMPLETED using persisted page-level totals
+    const runTotalsRes = await pool.query(
+      `
+      SELECT
+        COALESCE(SUM(ps.impressions), 0)::int AS total_impressions,
+        COALESCE(SUM(ps.clicks), 0)::int AS total_clicks,
+        COALESCE(
+          ROUND(
+            (SUM(ps.weighted_avg_position * GREATEST(1, ps.impressions)) /
+             NULLIF(SUM(GREATEST(1, ps.impressions)), 0))::numeric,
+            1
+          )::float8,
+          0
+        ) AS avg_position
+      FROM seo_page_snapshot ps
+      JOIN seo_tracked_page tp ON tp.id = ps.page_id
+      WHERE tp.publisher_code = $1
+        AND ps.snapshot_date = $2::date
+        AND ps.window_days = $3
+      `,
+      [publisherCode, snapshotDateStr, windowDays],
+    );
+    const totalImpressions = runTotalsRes.rows[0]?.total_impressions ?? 0;
+    const totalClicks = runTotalsRes.rows[0]?.total_clicks ?? 0;
+    const avgPosition = runTotalsRes.rows[0]?.avg_position ?? 0;
 
     await pool.query(
       `
@@ -805,6 +961,9 @@ async function cleanupOldSnapshots(
       AND NOT EXISTS (
         SELECT 1 FROM seo_tracked_keyword tk WHERE tk.page_id = tp.id
       )
+      AND NOT EXISTS (
+        SELECT 1 FROM seo_page_snapshot ps WHERE ps.page_id = tp.id
+      )
     `,
     [publisherCode],
   );
@@ -878,14 +1037,31 @@ export async function runSnapshots(options = {}) {
       try {
         console.log(`   ⏳ Fetching ${windowDays}-day GSC window...`);
         const gscResult = await fetchGscData(service, pub.siteUrl, windowDays);
-        const { pages, keywords } = processGscRows(gscResult.rows, {
+        const { pages: kwPages, keywords } = processGscRows(gscResult.rows, {
           minPosition,
           maxPosition,
           minImpressions,
         });
+        const pageMetrics = processGscPageRows(gscResult.pageRows);
+
+        const mergedPageMap = new Map();
+        for (const p of kwPages) mergedPageMap.set(p.canonicalPath, p);
+        for (const pm of pageMetrics) {
+          if (!mergedPageMap.has(pm.canonicalPath)) {
+            mergedPageMap.set(pm.canonicalPath, {
+              canonicalPath: pm.canonicalPath,
+              cleanUrl: pm.cleanUrl,
+              locale: pm.locale,
+              slug: pm.slug,
+            });
+          }
+        }
+        const pages = Array.from(mergedPageMap.values()).sort((a, b) =>
+          a.canonicalPath.localeCompare(b.canonicalPath),
+        );
 
         console.log(
-          `   📊 ${windowDays}d (${gscResult.startDateStr} -> ${gscResult.endDateStr}): ${gscResult.rows.length} raw rows -> ${keywords.length} report keywords across ${pages.length} pages`,
+          `   📊 ${windowDays}d (${gscResult.startDateStr} -> ${gscResult.endDateStr}): ${gscResult.rows.length} query+page / ${gscResult.pageRows.length} page rows -> ${keywords.length} keywords across ${pages.length} report pages`,
         );
 
         if (writeJson) {
@@ -931,6 +1107,7 @@ export async function runSnapshots(options = {}) {
           snapshotDateStr: gscResult.snapshotDateStr,
           trigger,
           pages,
+          pageMetrics,
           keywords,
         });
 
