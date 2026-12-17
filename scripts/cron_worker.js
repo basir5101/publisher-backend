@@ -108,13 +108,17 @@ export function isDeepSeekOffPeak(now = new Date()) {
 // - 'amr' runs every hour at :15 with limit 5  (01:15, 02:15, ...)
 // =============================================================================
 export const PUBLISHER_SCHEDULES = [
-  { prefix: "amr", minute: 5, limit: 8 },
-  { prefix: "mra", minute: 10, limit: 8 },
-  { prefix: "dim", minute: 15, limit: 12 },
+  { prefix: "amr", minute: 5, limit: 1 },
+  { prefix: "dir", minute: 6, limit: 7 },
+  { prefix: "mra", minute: 10, limit: 1 },
+  { prefix: "dir", minute: 11, limit: 7 },
+  { prefix: "dim", minute: 15, limit: 1 },
+  { prefix: "dir", minute: 16, limit: 11 },
   { prefix: "dir", minute: 20, limit: 16 },
   { prefix: "sdi", minute: 25, limit: 6 },
   { prefix: "miq", minute: 30, limit: 6 },
-  { prefix: "pmr", minute: 35, limit: 8 },
+  { prefix: "pmr", minute: 35, limit: 1 },
+  { prefix: "dir", minute: 36, limit: 7 },
   { prefix: "mpu", minute: 40, limit: 6 },
   { prefix: "idi", minute: 45, limit: 4 },
   { prefix: "rih", minute: 50, limit: 4 },
