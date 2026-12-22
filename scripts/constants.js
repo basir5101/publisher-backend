@@ -10,60 +10,70 @@ export const PUBLISHER_SITES = [
     siteUrl: "sc-domain:archivemarketresearch.com",
     publisherCode: "amr",
     type: "old",
+    ga4PropertyId: "571224261",
   },
   {
     domain: "datainsightsmarket.com",
     siteUrl: "sc-domain:datainsightsmarket.com",
     publisherCode: "dim",
     type: "old",
+    ga4PropertyId: "571247939",
   },
   {
     domain: "promarketreports.com",
     siteUrl: "sc-domain:promarketreports.com",
     publisherCode: "pmr",
     type: "old",
+    ga4PropertyId: "571239895",
   },
   {
     domain: "marketreportanalytics.com",
     siteUrl: "sc-domain:marketreportanalytics.com",
     publisherCode: "mra",
     type: "old",
+    ga4PropertyId: "571211446",
   },
   {
     domain: "datainsightsreports.com",
     siteUrl: "sc-domain:datainsightsreports.com",
     publisherCode: "dir",
     type: "old",
+    ga4PropertyId: "517377128",
   },
   {
     domain: "marketlensiq.com",
     siteUrl: "sc-domain:marketlensiq.com",
     publisherCode: "miq",
     type: "old",
+    ga4PropertyId: "571201150",
   },
   {
     domain: "sectordatainsights.com",
     siteUrl: "sc-domain:sectordatainsights.com",
     publisherCode: "sdi",
     type: "old",
+    ga4PropertyId: "571241310",
   },
   {
     domain: "marketdatapulse.com",
     siteUrl: "sc-domain:marketdatapulse.com",
     publisherCode: "mpu",
     type: "old",
+    ga4PropertyId: "571241132",
   },
   {
     domain: "industrydatainsights.com",
     siteUrl: "sc-domain:industrydatainsights.com",
     publisherCode: "idi",
     type: "old",
+    ga4PropertyId: "571224282",
   },
   {
     domain: "researchinsighthub.com",
     siteUrl: "sc-domain:researchinsighthub.com",
     publisherCode: "rih",
     type: "old",
+    ga4PropertyId: "571228619",
   },
 
   // --- New Publishers ---
@@ -72,14 +82,32 @@ export const PUBLISHER_SITES = [
     siteUrl: "sc-domain:insightmarketdata.com",
     publisherCode: "imd",
     type: "new",
+    ga4PropertyId: "571205050",
   },
   {
     domain: "industryresearchanalytics.com",
     siteUrl: "sc-domain:industryresearchanalytics.com",
     publisherCode: "ira",
     type: "new",
+    ga4PropertyId: "571257630",
   },
 ];
+
+/**
+ * Resolve GA4 numeric Property ID for a publisher (env override first, then constants).
+ */
+export function getGa4PropertyId(pubOrCode) {
+  const pub =
+    typeof pubOrCode === "string"
+      ? PUBLISHER_SITES.find(
+          (p) => p.publisherCode.toLowerCase() === pubOrCode.toLowerCase(),
+        )
+      : pubOrCode;
+  const code = (pub?.publisherCode || pubOrCode || "").toUpperCase();
+  const envVal = code ? process.env[`GA4_PROPERTY_${code}`] : null;
+  const raw = envVal || pub?.ga4PropertyId || null;
+  return raw ? String(raw).replace(/^properties\//i, "").trim() : null;
+}
 
 export const DEFAULT_REPORT_PRICE = {
   singlePrice: 4480.0,

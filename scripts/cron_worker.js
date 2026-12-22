@@ -4,6 +4,7 @@ import { realpathSync } from "fs";
 import { fileURLToPath } from "url";
 import { runSnapshots } from "./gap_finder.js";
 import { publishNewReport } from "./publish_new_report.js";
+import { runGa4Sync } from "./sync_ga4.js";
 import { syncAllPublishersFromGSC } from "./sync_gsc_keywords.js";
 import {
   ALLOWED_TRANSLATE_PUBLISHERS,
@@ -450,6 +451,8 @@ export async function triggerSitemapGeneration() {
 
 let lastSitemapTriggerKey = "";
 let lastSnapshotTriggerKey = "";
+let lastGa4SyncTriggerKey = "";
+const GA4_SYNC_CRON_HOUR_UTC = parseInt(process.env.GA4_SYNC_CRON_HOUR_UTC ?? "3", 10); // Daily 03:00 UTC
 let lastGscSyncTriggerKey = "";
 
 const SNAPSHOT_CRON_DAY_UTC = parseInt(process.env.SNAPSHOT_CRON_DAY_UTC ?? "1", 10); // 1 = Monday
@@ -532,6 +535,11 @@ export async function triggerSnapshotJob({
       cleanup: true,
       allowInteractive: false,
     });
+    try {
+      await runGa4Sync({ publisher, windows });
+    } catch (gaErr) {
+      console.warn(`⚠️ Post-snapshot GA4 sync skipped/failed: ${gaErr.message}`);
+    }
     snapshotRunnerState.lastFinishedAt = new Date().toISOString();
     return { started: true, results, state: snapshotRunnerState };
   } catch (err) {
@@ -618,6 +626,23 @@ export function startMinuteDispatcher(options = {}) {
             trigger: "WEEKLY_CRON",
           }).catch((err) => {
             console.error(`❌ Error in weekly GSC snapshot:`, err.message || err);
+          });
+        }
+      }
+
+      // Daily GA4 Sync (default: 03:00 UTC)
+      if (
+        now.getUTCHours() === GA4_SYNC_CRON_HOUR_UTC &&
+        now.getUTCMinutes() === 0
+      ) {
+        const gaKey = `${now.getUTCFullYear()}-${now.getUTCMonth() + 1}-${now.getUTCDate()}`;
+        if (lastGa4SyncTriggerKey !== gaKey) {
+          lastGa4SyncTriggerKey = gaKey;
+          console.log(
+            `\n📊 [${now.toISOString()}] Scheduled Daily GA4 Sync started across all publishers.`,
+          );
+          runGa4Sync({ publisher: "all", windows: [7, 28] }).catch((err) => {
+            console.error(`❌ Error in daily GA4 sync:`, err.message || err);
           });
         }
       }

@@ -112,87 +112,72 @@ async function queryGscPriorityUpdateReports(prefix, limit, isNew) {
     pushUnique(res1.rows);
   }
 
-  // Stage 2: Priority 1 — Striking Zone (Pos 8-30) driven from indexed seo_tracked_page
+  // Stage 2: Priority 1 — Striking Zone (Pos 8-30) + Low-Engagement Leaks driven from seo_tracked_page
   if (collected.length < limit) {
     const remaining = limit - collected.length;
     const excludeIds = Array.from(seenIds);
-    let res2;
+    const tableSql = isNew ? `"report"` : `"${prefix}_report"`;
+    const joinCondSql = isNew
+      ? `r.publisher_code = $1 AND r.slug = tp.slug`
+      : `r.id = substring(tp.slug FROM '-([0-9]+)$')::int AND r.slug = tp.slug`;
+    const extraColsSql = isNew
+      ? `r."content_key", r."keyword_data_Id", ${NEW_PUBLISHER_CROSS_COUNT_SQL},`
+      : "";
+    const legacySlugRegexSql = isNew ? "" : "AND tp.slug ~ '-[0-9]+$'";
 
-    if (isNew) {
-      res2 = await pool.query(
-        `
-        SELECT
-          r.id,
-          r.active,
-          r."marketKeyword",
-          r.slug,
-          r."content_key",
-          r."categoryId",
-          r."keyword_data_Id",
-          'priority_1_striking'::text AS upgrade_tier,
-          NULL::text AS link_source_report_id,
-          NULL::text AS discovery_keyword,
-          tp.total_impressions::int AS gsc_impressions,
-          tp.weighted_avg_position AS gsc_avg_position,
-          tp.best_position AS gsc_best_position,
-          ${NEW_PUBLISHER_CROSS_COUNT_SQL}
-        FROM seo_tracked_page tp
-        JOIN "report" r
-          ON r.publisher_code = $1
-         AND r.slug = tp.slug
-        WHERE tp.publisher_code = $1
-          AND tp.locale = 'en'
-          AND tp.total_impressions >= 5
-          AND (
-            tp.weighted_avg_position BETWEEN 8 AND 30
-            OR tp.best_position BETWEEN 8 AND 30
+    const res2 = await pool.query(
+      `
+      SELECT
+        r.id,
+        r.active,
+        r."marketKeyword",
+        r.slug,
+        r."categoryId",
+        ${extraColsSql}
+        'priority_1_striking'::text AS upgrade_tier,
+        NULL::text AS link_source_report_id,
+        NULL::text AS discovery_keyword,
+        tp.total_impressions::int AS gsc_impressions,
+        tp.weighted_avg_position AS gsc_avg_position,
+        tp.best_position AS gsc_best_position,
+        tp.ga_organic_sessions_28d::int AS ga_organic_sessions,
+        tp.ga_organic_engagement_rate AS ga_organic_engagement_rate,
+        tp.ga_leads_28d::int AS ga_leads
+      FROM seo_tracked_page tp
+      JOIN ${tableSql} r ON ${joinCondSql}
+      WHERE tp.publisher_code = $1
+        AND tp.locale = 'en'
+        ${legacySlugRegexSql}
+        AND tp.total_impressions >= 5
+        AND (
+          tp.weighted_avg_position BETWEEN 8 AND 30
+          OR tp.best_position BETWEEN 8 AND 30
+          OR (
+            tp.best_position BETWEEN 4 AND 7
+            AND COALESCE(tp.ga_organic_sessions_28d, 0) >= 3
+            AND COALESCE(tp.ga_organic_engagement_rate, 100) < 35
           )
-          AND NOT (COALESCE(tp.best_position, 99) <= 3 AND COALESCE(tp.total_clicks, 0) > 0)
-          AND r.active = true
-          AND r."updatedAt" < NOW() - INTERVAL '3 months'
-          ${excludeIds.length > 0 ? `AND NOT (r.id::text = ANY($3::text[]))` : ""}
-        ORDER BY tp.total_impressions DESC, tp.weighted_avg_position ASC, r."updatedAt" ASC
-        LIMIT $2;
-        `,
-        excludeIds.length > 0 ? [prefix, remaining, excludeIds] : [prefix, remaining],
-      );
-    } else {
-      res2 = await pool.query(
-        `
-        SELECT
-          r.id,
-          r.active,
-          r."marketKeyword",
-          r.slug,
-          r."categoryId",
-          'priority_1_striking'::text AS upgrade_tier,
-          NULL::text AS link_source_report_id,
-          NULL::text AS discovery_keyword,
-          tp.total_impressions::int AS gsc_impressions,
-          tp.weighted_avg_position AS gsc_avg_position,
-          tp.best_position AS gsc_best_position
-        FROM seo_tracked_page tp
-        JOIN "${prefix}_report" r
-          ON r.id = substring(tp.slug FROM '-([0-9]+)$')::int
-         AND r.slug = tp.slug
-        WHERE tp.publisher_code = $1
-          AND tp.locale = 'en'
-          AND tp.slug ~ '-[0-9]+$'
-          AND tp.total_impressions >= 5
-          AND (
-            tp.weighted_avg_position BETWEEN 8 AND 30
-            OR tp.best_position BETWEEN 8 AND 30
-          )
-          AND NOT (COALESCE(tp.best_position, 99) <= 3 AND COALESCE(tp.total_clicks, 0) > 0)
-          AND r.active = true
-          AND r."updatedAt" < NOW() - INTERVAL '3 months'
-          ${excludeIds.length > 0 ? `AND NOT (r.id::text = ANY($3::text[]))` : ""}
-        ORDER BY tp.total_impressions DESC, tp.weighted_avg_position ASC, r."updatedAt" ASC
-        LIMIT $2;
-        `,
-        excludeIds.length > 0 ? [prefix, remaining, excludeIds] : [prefix, remaining],
-      );
-    }
+        )
+        AND NOT (COALESCE(tp.best_position, 99) <= 3 AND COALESCE(tp.total_clicks, 0) > 0)
+        AND r.active = true
+        AND r."updatedAt" < NOW() - INTERVAL '3 months'
+        ${excludeIds.length > 0 ? `AND NOT (r.id::text = ANY($3::text[]))` : ""}
+      ORDER BY (
+        tp.total_impressions
+        + (COALESCE(tp.ga_leads_28d, 0) * 500)
+        + CASE
+            WHEN COALESCE(tp.ga_organic_sessions_28d, 0) >= 3
+             AND COALESCE(tp.ga_organic_engagement_rate, 100) < 35
+            THEN COALESCE(tp.ga_organic_sessions_28d, 0) * 25
+            ELSE 0
+          END
+      ) DESC,
+      tp.weighted_avg_position ASC,
+      r."updatedAt" ASC
+      LIMIT $2;
+      `,
+      excludeIds.length > 0 ? [prefix, remaining, excludeIds] : [prefix, remaining],
+    );
     pushUnique(res2.rows);
   }
 
