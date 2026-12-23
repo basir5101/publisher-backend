@@ -993,9 +993,8 @@ export async function publishNewReport(
                   `✅ [${keyword}] Published JSON bundle to R2 "rd-content": ${bundleKey}`,
                 );
               } else {
-                console.error(
-                  `[${keyword}] ❌ R2 bundle upload failed:`,
-                  uploadResult.error,
+                throw new Error(
+                  `R2 bundle upload failed (${bundleKey}): ${uploadResult.error || "unknown error"}`,
                 );
               }
 
@@ -1040,9 +1039,8 @@ export async function publishNewReport(
               if (rdUpload.success && rmUpload.success) {
                 console.log(`✅ [${keyword}] Published successfully.`);
               } else {
-                console.error(
-                  `[${keyword}] ❌ R2 upload failed:`,
-                  rdUpload.error || rmUpload.error,
+                throw new Error(
+                  `R2 upload failed (rd=${rdUpload.success}, rm=${rmUpload.success}): ${rdUpload.error || rmUpload.error || "unknown error"}`,
                 );
               }
 
